@@ -1,0 +1,22 @@
+// What every group of checks uses: a check that panics when it fails.
+
+use sqlite.{SqliteError}
+
+/// Panics with `what` unless `ok`.
+pub fn expect(ok: Bool, what: String) {
+    if not ok {
+        panic(`failed: {what}`)
+    }
+}
+
+/// Panics unless `f` fails with an error whose text holds `text`.
+pub fn fails<T>(f: fn() -> T ! SqliteError uses Fs, text: String) uses Fs {
+    const _ = f() catch e => {
+        const shown = `{e}`
+        if not shown.contains(text) {
+            panic(`failed: expected an error with "{text}", got {shown}`)
+        }
+        return
+    }
+    panic(`failed: expected an error with "{text}", but it succeeded`)
+}

@@ -1,0 +1,250 @@
+// SQL as SQLite reads it, cut into tokens: for colouring a query and for
+// the checks in syntax.kav. Pure. Positions count characters from 0.
+// SQLite's own rules: parameters `?`, `?NNN`, `:name`, `@name`, `$name`;
+// names in "double quotes", [brackets] or `backticks`; blobs X'…'; block
+// comments don't nest; no backslash escapes.
+
+/// What a token is.
+pub(out) type TokenKind =
+    Keyword |
+    Name |
+    QuotedName |
+    Text |
+    Blob |
+    Number |
+    Param |
+    Operator |
+    Punct |
+    Comment |
+    Space
+
+/// A piece of the SQL: what it is, where it starts, its text.
+pub(out) type Token {
+    pub kind: TokenKind
+    pub at: Int
+    pub text: String
+}
+
+/// The tokens, and what couldn't be read (a string that never ends).
+pub(out) type Lexed {
+    pub tokens: [Token]
+    pub problems: [LiteralProblem]
+}
+
+/// The words SQLite gives a meaning to, as tools colour them.
+pub(out) fn keywords() -> [String] {
+    [
+        "select", "from", "where", "and", "or", "not", "in", "is", "null", "true", "false", "insert", "into",
+        "values", "update", "set", "delete", "returning", "create", "table", "drop", "alter", "add", "column",
+        "index", "unique", "primary", "key", "foreign", "references", "on", "join", "left", "right", "inner",
+        "outer", "full", "cross", "natural", "using", "group", "by", "order", "asc", "desc", "nulls", "first",
+        "last", "having", "limit", "offset", "distinct", "as", "case", "when", "then", "else", "end", "union",
+        "all", "intersect", "except", "exists", "between", "like", "glob", "match", "regexp", "with", "recursive",
+        "begin", "commit", "rollback", "savepoint", "release", "transaction", "default", "constraint", "check",
+        "cascade", "restrict", "if", "view", "trigger", "before", "after", "instead", "of", "for", "each", "row",
+        "temp", "temporary", "virtual", "without", "rowid", "strict", "autoincrement", "conflict", "replace",
+        "ignore", "abort", "fail", "do", "nothing", "integer", "real", "text", "blob", "numeric", "collate",
+        "escape", "pragma", "vacuum", "analyze", "attach", "detach", "database", "explain", "query", "plan",
+        "over", "partition", "window", "filter", "deferrable", "deferred", "immediate", "exclusive", "indexed",
+    ]
+}
+
+fn is_space(c: Char) -> Bool {
+    c == ' ' or c == '\t' or c == '\n' or Int(c) == 13 or Int(c) == 12
+}
+
+fn is_digit(c: Char) -> Bool {
+    c >= '0' and c <= '9'
+}
+
+/// A character that can start a name: a letter, `_`, or any non-ASCII one.
+fn starts_name(c: Char) -> Bool {
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or Int(c) >= 128
+}
+
+fn in_name(c: Char) -> Bool {
+    starts_name(c) or is_digit(c) or c == '$'
+}
+
+fn is_operator(c: Char) -> Bool {
+    "+-*/<>=~!&|%".contains(`{c}`)
+}
+
+/// Just past the `close` that ends what starts at `from`, where a doubled
+/// `close` is one inside (`''`, `""`); `none` when it never ends.
+fn quoted_end(cs: [Char], from: Int, close: Char, doubled: Bool) -> Int?
+    require from >= 0 and from < cs.len()
+{
+    let i = from + 1
+    while i < cs.len() {
+        if cs[i] == close {
+            if doubled and i + 1 < cs.len() and cs[i + 1] == close {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    none
+}
+
+/// Where a block comment ends; SQLite's don't nest.
+fn comment_end(cs: [Char], from: Int) -> Int?
+    require from >= 0 and from < cs.len()
+{
+    let i = from + 2
+    while i + 1 < cs.len() {
+        if cs[i] == '*' and cs[i + 1] == '/' {
+            return i + 2
+        }
+        i += 1
+    }
+    none
+}
+
+/// One token read: its kind, where it ends, and a problem if it never ends.
+type Step {
+    kind: TokenKind
+    end: Int
+    problem: LiteralProblem? = none
+}
+
+fn closed(cs: [Char], kind: TokenKind, end: Int?, problem: LiteralProblem) -> Step {
+    if let e = end {
+        return Step(kind: kind, end: e)
+    }
+    Step(kind: kind, end: cs.len(), problem: problem)
+}
+
+fn unclosed(at: Int, what: String, close: String) -> LiteralProblem {
+    LiteralProblem(at: at, length: 1, message: `this {what} is never closed`, hint: `end it with {close}`)
+}
+
+/// The end of a run of characters `keep` accepts, from `from`.
+fn run_end(cs: [Char], from: Int, keep: fn(Char) -> Bool) -> Int {
+    let i = from
+    while i < cs.len() and keep(cs[i]) {
+        i += 1
+    }
+    i
+}
+
+/// A name or keyword at `i`, or a blob `X'…'`.
+fn word(sql: String, cs: [Char], i: Int, words: [String]) -> Step
+    require i >= 0 and i < cs.len()
+{
+    const end = run_end(cs, i, in_name)
+    const w = sql[i:end].lower()
+    if w == "x" and end < cs.len() and cs[end] == '\'' {
+        return closed(cs, TokenKind.Blob, quoted_end(cs, end, '\'', false), unclosed(i, "blob", "'"))
+    }
+    Step(kind: if words.contains(w) { TokenKind.Keyword } else { TokenKind.Name }, end: end)
+}
+
+fn in_digits(c: Char) -> Bool {
+    is_digit(c) or c == '_'
+}
+
+/// A number at `i`: `0x1F`, `1_000`, `1.5e-3`. One that runs into a name
+/// (`12abc`) is nothing SQLite reads.
+fn number(sql: String, cs: [Char], i: Int) -> Step
+    require i >= 0 and i < cs.len()
+    example number("1.5e-3+1", "1.5e-3+1".chars(), 0).end == 6
+    example number("12abc", "12abc".chars(), 0).problem != none
+{
+    const at = (k: Int) => if k < cs.len() { cs[k] } else { ' ' }
+    let end = i
+    if cs[i] == '0' and (at(i + 1) == 'x' or at(i + 1) == 'X') {
+        end = run_end(cs, i + 2, ch => in_digits(ch) or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F'))
+    } else {
+        end = run_end(cs, i, in_digits)
+        if at(end) == '.' {
+            end = run_end(cs, end + 1, in_digits)
+        }
+        const sign = if at(end + 1) == '+' or at(end + 1) == '-' { 1 } else { 0 }
+        if (at(end) == 'e' or at(end) == 'E') and is_digit(at(end + 1 + sign)) {
+            end = run_end(cs, end + 1 + sign, in_digits)
+        }
+    }
+    if in_name(at(end)) {
+        const all = run_end(cs, end, in_name)
+        return Step(kind: TokenKind.Number, end: all, problem: LiteralProblem(at: i, length: all - i, message: `{sql[i:all]} isn't a number or a name`, hint: "a name can't start with a digit, unless it is quoted"))
+    }
+    Step(kind: TokenKind.Number, end: end)
+}
+
+/// The token that starts at `i`.
+fn step(sql: String, cs: [Char], i: Int, words: [String]) -> Step
+    require i >= 0 and i < cs.len()
+{
+    const c = cs[i]
+    const next = if i + 1 < cs.len() { cs[i + 1] } else { ' ' }
+    if is_space(c) {
+        return Step(kind: TokenKind.Space, end: run_end(cs, i, is_space))
+    }
+    if c == '-' and next == '-' {
+        return Step(kind: TokenKind.Comment, end: run_end(cs, i, ch => ch != '\n'))
+    }
+    if c == '/' and next == '*' {
+        return closed(cs, TokenKind.Comment, comment_end(cs, i), unclosed(i, "comment", "*/"))
+    }
+    if c == '\'' {
+        return closed(cs, TokenKind.Text, quoted_end(cs, i, '\'', true), unclosed(i, "text", "' (write '' for a quote inside)"))
+    }
+    if c == '"' {
+        return closed(cs, TokenKind.QuotedName, quoted_end(cs, i, '"', true), unclosed(i, "quoted name", `" (text takes single quotes)`))
+    }
+    if c == '[' {
+        return closed(cs, TokenKind.QuotedName, quoted_end(cs, i, ']', false), unclosed(i, "[name]", "]"))
+    }
+    if c == '`' {
+        return closed(cs, TokenKind.QuotedName, quoted_end(cs, i, '`', true), unclosed(i, "`name`", "`"))
+    }
+    if c == '?' {
+        return Step(kind: TokenKind.Param, end: run_end(cs, i + 1, is_digit))
+    }
+    if (c == ':' or c == '@' or c == '$') and starts_name(next) or (c == '$' and is_digit(next)) {
+        return Step(kind: TokenKind.Param, end: run_end(cs, i + 1, in_name))
+    }
+    if is_digit(c) or (c == '.' and is_digit(next)) {
+        return number(sql, cs, i)
+    }
+    if starts_name(c) {
+        return word(sql, cs, i, words)
+    }
+    if is_operator(c) {
+        return Step(kind: TokenKind.Operator, end: run_end(cs, i, is_operator).max(i + 1))
+    }
+    Step(kind: TokenKind.Punct, end: i + 1)
+}
+
+/// `sql` cut into tokens. Never fails: what can't be read becomes a
+/// problem, and the rest of the text one last token.
+pub(out) fn lex(sql: String) -> Lexed
+    example lex("select ?1").tokens[2] == Token(kind: TokenKind.Param, at: 7, text: "?1")
+    example lex("select [a b]").tokens[2].kind == TokenKind.QuotedName
+    example lex("x'00ff'").tokens[0].kind == TokenKind.Blob
+    example lex("'open").problems.len() == 1
+    example lex("/* a /* b */ c").tokens.len() == 3
+{
+    const cs = sql.chars()
+    const words = keywords()
+    let tokens: [Token] = []
+    let problems: [LiteralProblem] = []
+    let i = 0
+    while i < cs.len() {
+        const s = step(sql, cs, i, words)
+        if let p = s.problem {
+            problems.push(p)
+        }
+        tokens.push(Token(kind: s.kind, at: i, text: sql[i:s.end]))
+        i = s.end
+    }
+    Lexed(tokens: tokens, problems: problems)
+}
+
+/// The tokens that mean something: no spaces, no comments.
+pub(out) fn significant(tokens: [Token]) -> [Token] {
+    tokens.filter(t => t.kind != TokenKind.Space and t.kind != TokenKind.Comment)
+}

@@ -1,0 +1,65 @@
+// The statements a connection keeps prepared, by their SQL text: at most
+// `keep`, and the one prepared first is forgotten first, so a hit writes
+// nothing. A query found here skips the checks and SQLite's parsing.
+// Used only under the connection's lock.
+
+use clib
+use clib.{Stmt}
+
+/// A prepared statement and when it was prepared.
+type Entry {
+    stmt: Stmt
+    made: Int
+}
+
+/// One connection's prepared statements.
+pub(out) type Cache {
+    map: Shared<{String: Entry}>
+    clock: Shared<Int>
+    keep: Int
+
+    /// The statement prepared for `sql`, if there is one.
+    pub fn get(self, sql: String) -> Stmt? {
+        self.map.get().get(sql)?.stmt
+    }
+
+    /// Whether statements are kept: prepare them not owned, for `put`.
+    pub fn keeps(self) -> Bool {
+        self.keep > 0
+    }
+
+    /// Keeps `s`, prepared not owned, as the statement for `sql`. When the
+    /// cache is full, the statement prepared first is finalized.
+    pub fn put(self, sql: String, s: Stmt) {
+        if self.keep == 0 {
+            return
+        }
+        const made = self.clock.update(n => n + 1)
+        const keep = self.keep
+        self.map.update(m => {
+            let n = m
+            if n.len() >= keep {
+                let oldest = ""
+                let first = -1
+                for (k, e) in m {
+                    if first < 0 or e.made < first {
+                        oldest = k
+                        first = e.made
+                    }
+                }
+                if let e = m.get(oldest) {
+                    clib.finalize(e.stmt)
+                }
+                n.remove(oldest)
+            }
+            n[sql] = Entry(stmt: s, made: made)
+            n
+        })
+    }
+}
+
+/// An empty cache that keeps at most `keep` statements; none when `keep`
+/// is 0.
+pub(out) fn cache(keep: Int) -> Cache {
+    Cache(map: Shared({:}), clock: Shared(0), keep: keep.max(0))
+}

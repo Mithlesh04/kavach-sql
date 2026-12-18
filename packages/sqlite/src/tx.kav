@@ -1,0 +1,58 @@
+// Transactions on a `Db`: all of the work, or none. The outermost one is
+// `BEGIN IMMEDIATE`, which takes the write lock at once, so two writers
+// wait for each other at the start instead of one failing halfway; inner
+// ones are savepoints.
+//
+// SQLite may roll back the whole transaction itself (`ON CONFLICT
+// ROLLBACK`, a trigger's `RAISE(ROLLBACK)`, a full disk). Work that caught
+// that error must not go on outside any transaction, so `began` tells
+// every later statement to fail (`Db.begin` in run.kav).
+
+use sqlite
+use sqlite.{Db, SqliteError}
+use clib
+
+extend Db {
+    /// Runs `work` in a transaction: committed when it succeeds, rolled
+    /// back when it fails, with its error. Inside another transaction it
+    /// is a savepoint: its failure undoes only its own work.
+    pub fn transaction<T>(self, work: fn(Db) -> T ! SqliteError uses Fs) -> T ! SqliteError uses Fs {
+        const depth = self.depth.update(d => d + 1)
+        const name = `kavach_{depth}`
+        const outer = depth == 1
+        self.run_script(if outer { "begin immediate" } else { `savepoint {name}` }) catch e => {
+            self.depth.update(d => d - 1)
+            fail e
+        }
+        if outer {
+            self.began.update(_ => true)
+        }
+        const result = work(self) catch e => {
+            self.undo(outer, name)
+            fail e
+        }
+        if outer {
+            self.began.update(_ => false)
+        }
+        self.run_script(if outer { "commit" } else { `release {name}` }) catch e => {
+            self.undo(outer, name)
+            fail e
+        }
+        self.depth.update(d => d - 1)
+        result
+    }
+
+    /// Rolls back the transaction or savepoint `name`, as far as the
+    /// connection still has it.
+    fn undo(self, outer: Bool, name: String) {
+        if outer {
+            self.began.update(_ => false)
+            if not clib.autocommit(self.handle) {
+                self.run_script("rollback") catch _ => {}
+            }
+        } else {
+            self.run_script(`rollback to {name}; release {name}`) catch _ => {}
+        }
+        self.depth.update(d => d - 1)
+    }
+}

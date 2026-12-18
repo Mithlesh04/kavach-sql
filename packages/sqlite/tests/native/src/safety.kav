@@ -1,0 +1,48 @@
+// Security: values can't change a query, the connection's safe settings
+// hold, text that isn't UTF-8 is refused, and tasks can share a `Db`.
+
+use std.json
+use sqlite
+use sqlite.{sql, script, Db, SqliteError}
+use check.{expect, fails}
+
+type Count {
+    n: Int
+}
+
+pub fn run(db: Db) ! SqliteError uses Fs, Console {
+    try db.script(script"create table words (w text)")
+
+    // An injection attempt is only a value.
+    const attack = "x'); drop table words; --"
+    const _ = try db.exec(sql"insert into words (w) values (?1)", [json.of(attack)])
+    const got = try db.rows(sql"select w from words")
+    expect(got.len() == 1 and got[0] == json.of({"w": json.of(attack)}), "an injection attempt is stored as text")
+
+    // The settings every connection opens with.
+    const settings = try db.rows(sql"select * from pragma_foreign_keys(), pragma_trusted_schema()")
+    expect(settings[0] == json.of({"foreign_keys": json.of(1), "trusted_schema": json.of(0)}), `foreign keys on, trusted schema off: {settings[0]}`)
+
+    // Text that isn't UTF-8 is refused, with a hint, not panicked on.
+    fails(() => try db.rows(sql"select cast(x'ff' as text) as t"), "isn't UTF-8")
+
+    // Tasks sharing one connection: every insert lands.
+    try db.script(script"create table hits (task integer, i integer)")
+    let tasks: [Task<Int>] = []
+    for t in 0..8 {
+        tasks.push(spawn hit(db, t))
+    }
+    for task in tasks {
+        const _ = task.wait() catch e => panic(`a task failed: {e}`)
+    }
+    const counted = try db.query<Count>(sql"select count(*) as n from hits")
+    expect(counted[0].n == 8 * 50, "8 tasks × 50 inserts on one connection")
+    print("safety: values stay values, safe settings, UTF-8 checked, tasks share a connection")
+}
+
+fn hit(db: Db, t: Int) -> Int ! SqliteError uses Fs {
+    for i in 0..50 {
+        const _ = try db.exec(sql"insert into hits (task, i) values (?1, ?2)", [json.of(t), json.of(i)])
+    }
+    t
+}

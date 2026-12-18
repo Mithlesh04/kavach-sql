@@ -1,0 +1,359 @@
+// SQLite's C library, and the only `unsafe` code of the package. Each C
+// call sits in a small safe function. SQL and text go to C as `Bytes` with
+// their length, so a zero byte inside can't cut them short or panic.
+// Handles close themselves: a statement is finalized when the last value
+// holding it ends (`Drop`), on errors too, and so is the connection.
+// C runs only natively (Kavach spec 10.7): `kavach build` or `run --native`.
+
+use std.time
+
+extern c "sqlite3" {
+    fn sqlite3_open_v2(name: Bytes, db: Ptr<Ptr<UInt8>>, flags: Int32, vfs: Ptr<UInt8>) -> Int32
+    fn sqlite3_close_v2(db: Ptr<UInt8>) -> Int32
+    fn sqlite3_extended_result_codes(db: Ptr<UInt8>, on: Int32) -> Int32
+    fn sqlite3_busy_timeout(db: Ptr<UInt8>, ms: Int32) -> Int32
+    fn sqlite3_db_mutex(db: Ptr<UInt8>) -> Ptr<UInt8>
+    fn sqlite3_mutex_enter(m: Ptr<UInt8>)
+    fn sqlite3_mutex_leave(m: Ptr<UInt8>)
+    fn sqlite3_errmsg(db: Ptr<UInt8>) -> Ptr<UInt8>
+    fn sqlite3_extended_errcode(db: Ptr<UInt8>) -> Int32
+    fn sqlite3_error_offset(db: Ptr<UInt8>) -> Int32
+    fn sqlite3_errstr(code: Int32) -> Ptr<UInt8>
+    fn sqlite3_prepare_v2(db: Ptr<UInt8>, sql: Ptr<UInt8>, n: Int32, stmt: Ptr<Ptr<UInt8>>, tail: Ptr<Ptr<UInt8>>) -> Int32
+    fn sqlite3_finalize(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_next_stmt(db: Ptr<UInt8>, stmt: Ptr<UInt8>) -> Ptr<UInt8>
+    fn sqlite3_step(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_reset(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_clear_bindings(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_bind_parameter_count(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_bind_null(stmt: Ptr<UInt8>, i: Int32) -> Int32
+    fn sqlite3_bind_int64(stmt: Ptr<UInt8>, i: Int32, v: Int) -> Int32
+    fn sqlite3_bind_double(stmt: Ptr<UInt8>, i: Int32, v: Float) -> Int32
+    fn sqlite3_bind_text(stmt: Ptr<UInt8>, i: Int32, v: Bytes, n: Int32, destructor: Ptr<UInt8>) -> Int32
+    fn sqlite3_bind_blob(stmt: Ptr<UInt8>, i: Int32, v: Bytes, n: Int32, destructor: Ptr<UInt8>) -> Int32
+    fn sqlite3_column_count(stmt: Ptr<UInt8>) -> Int32
+    fn sqlite3_column_name(stmt: Ptr<UInt8>, i: Int32) -> Ptr<UInt8>
+    fn sqlite3_column_decltype(stmt: Ptr<UInt8>, i: Int32) -> Ptr<UInt8>
+    fn sqlite3_column_type(stmt: Ptr<UInt8>, i: Int32) -> Int32
+    fn sqlite3_column_int64(stmt: Ptr<UInt8>, i: Int32) -> Int
+    fn sqlite3_column_double(stmt: Ptr<UInt8>, i: Int32) -> Float
+    fn sqlite3_column_text(stmt: Ptr<UInt8>, i: Int32) -> Ptr<UInt8>
+    fn sqlite3_column_blob(stmt: Ptr<UInt8>, i: Int32) -> Ptr<UInt8>
+    fn sqlite3_column_bytes(stmt: Ptr<UInt8>, i: Int32) -> Int32
+    fn sqlite3_changes64(db: Ptr<UInt8>) -> Int
+    fn sqlite3_last_insert_rowid(db: Ptr<UInt8>) -> Int
+    fn sqlite3_get_autocommit(db: Ptr<UInt8>) -> Int32
+    fn sqlite3_libversion() -> Ptr<UInt8>
+    fn sqlite3_progress_handler(db: Ptr<UInt8>, steps: Int32, handler: fn(Ptr<Int>) -> Int32, deadline: Ptr<Int>)
+}
+
+/// SQLite's result codes this package acts on.
+pub(out) fn ok() -> Int { 0 }
+pub(out) fn row() -> Int { 100 }
+pub(out) fn done() -> Int { 101 }
+
+/// Column storage classes, as `sqlite3_column_type` gives them.
+pub(out) fn integer() -> Int { 1 }
+pub(out) fn float() -> Int { 2 }
+pub(out) fn text() -> Int { 3 }
+pub(out) fn blob() -> Int { 4 }
+
+/// An open connection, closed when the last value holding it ends: only
+/// then can no other task be waiting for its lock. `open` turns false at
+/// `close`, which stops all use before that. Closing finalizes every
+/// statement still prepared first: the ones the cache kept.
+pub(out) type Handle: Drop {
+    ptr: Ptr<UInt8>
+    open: Shared<Bool>
+    /// When the running statement must stop, in `time.monotonic_ms()`;
+    /// 0 for no limit. Memory of its own, so SQLite's progress handler
+    /// can read it.
+    deadline: Ptr<Int>
+
+    fn drop(self) {
+        unsafe {
+            let s = sqlite3_next_stmt(self.ptr, Ptr.from_int(0))
+            while s != Ptr.from_int(0) {
+                const _ = sqlite3_finalize(s)
+                s = sqlite3_next_stmt(self.ptr, Ptr.from_int(0))
+            }
+            const _ = sqlite3_close_v2(self.ptr)
+            free(self.deadline)
+        }
+    }
+}
+
+/// SQLite's progress handler: stops the running statement once its
+/// deadline has passed (SQLITE_INTERRUPT). C calls it every 1,000 steps.
+fn past_deadline(deadline: Ptr<Int>) -> Int32 {
+    const d = unsafe { deadline.read(0) }
+    if d > 0 and time.monotonic_ms() > d { 1 } else { 0 }
+}
+
+/// Gives the statements run from now until `clear_deadline` at most `ms`
+/// milliseconds; 0 for no limit. Called under the connection's lock.
+pub(out) fn set_deadline(h: Handle, ms: Int) {
+    unsafe { h.deadline.write(0, if ms > 0 { time.monotonic_ms() + ms } else { 0 }) }
+}
+
+/// The result code of a statement its deadline stopped.
+pub(out) fn interrupted() -> Int { 9 }
+
+/// A prepared statement. One `owned` is finalized when the last value
+/// holding it ends; one the cache keeps isn't, since natively a `Drop`
+/// value kept in a map can be dropped too early (docs/kavach-needs.md,
+/// DF): the cache and the connection finalize those.
+pub(out) type Stmt: Drop {
+    ptr: Ptr<UInt8>
+    owned: Bool
+
+    fn drop(self) {
+        if self.owned {
+            unsafe {
+                const _ = sqlite3_finalize(self.ptr)
+            }
+        }
+    }
+}
+
+/// Finalizes `s` now if it isn't owned (one that is owned is finalized
+/// when dropped): for a statement refused before the cache kept it.
+pub(out) fn discard(s: Stmt) {
+    if not s.owned {
+        finalize(s)
+    }
+}
+
+/// Finalizes `s`, which the cache kept: it must not be used again.
+pub(out) fn finalize(s: Stmt) {
+    unsafe {
+        const _ = sqlite3_finalize(s.ptr)
+    }
+}
+
+/// A statement in use: reset, and its values cleared, when this value
+/// ends, on errors too, so a statement kept for later holds no lock on
+/// the file and no values.
+pub(out) type Using: Drop {
+    ptr: Ptr<UInt8>
+
+    fn drop(self) {
+        unsafe {
+            const _ = sqlite3_reset(self.ptr)
+            const _ = sqlite3_clear_bindings(self.ptr)
+        }
+    }
+}
+
+/// Resets `s` and clears its values, ready to run again.
+pub(out) fn reset(s: Stmt) {
+    unsafe {
+        const _ = sqlite3_reset(s.ptr)
+        const _ = sqlite3_clear_bindings(s.ptr)
+    }
+}
+
+/// Whether `prepare` found no statement: finalizing it does nothing.
+pub(out) fn empty(s: Stmt) -> Bool {
+    unsafe { s.ptr == Ptr.from_int(0) }
+}
+
+/// Starts using `s`: it is reset when the result ends.
+pub(out) fn using(s: Stmt) -> Using {
+    Using(ptr: s.ptr)
+}
+
+/// The connection's lock, held from `lock` until this value ends, so a
+/// statement's steps and the error read after them aren't mixed with
+/// another task's.
+pub(out) type Locked: Drop {
+    mutex: Ptr<UInt8>
+
+    fn drop(self) {
+        unsafe { sqlite3_mutex_leave(self.mutex) }
+    }
+}
+
+/// Opens `path` with `flags`, or gives SQLite's code and message.
+pub(out) fn open(path: String, flags: Int, busy_ms: Int) -> Handle ! (Int, String)
+    require busy_ms >= 0 and busy_ms <= 2_147_483_647
+{
+    unsafe {
+        const out: Ptr<Ptr<UInt8>> = alloc(1)
+        const rc = Int(sqlite3_open_v2(path.bytes() + Bytes([0]), out, Int32(flags), Ptr.from_int(0)))
+        const db = out.read(0)
+        free(out)
+        if rc != 0 {
+            const message = if db == Ptr.from_int(0) { message_of(rc) } else { sqlite3_errmsg(db).text() ?? message_of(rc) }
+            const _ = sqlite3_close_v2(db)
+            fail (rc, message)
+        }
+        const _ = sqlite3_extended_result_codes(db, 1)
+        const _ = sqlite3_busy_timeout(db, Int32(busy_ms))
+        const deadline: Ptr<Int> = alloc(1)
+        sqlite3_progress_handler(db, 1_000, past_deadline, deadline)
+        Handle(ptr: db, open: Shared(true), deadline: deadline)
+    }
+}
+
+/// Takes the connection's lock, if it is still open.
+pub(out) fn lock(h: Handle) -> Locked? {
+    unsafe {
+        const m = sqlite3_db_mutex(h.ptr)
+        sqlite3_mutex_enter(m)
+        const held = Locked(mutex: m)
+        if not h.open.get() {
+            return none
+        }
+        held
+    }
+}
+
+/// Stops all use of the connection; it closes when its last holder ends.
+pub(out) fn close(h: Handle) {
+    const _held = lock(h)
+    h.open.update(_ => false)
+}
+
+/// SQLite's description of the result code `rc`.
+pub(out) fn message_of(rc: Int) -> String {
+    unsafe { sqlite3_errstr(Int32(rc)).text() ?? `SQLite error {rc}` }
+}
+
+/// The last error on the connection: its extended code, message, and the
+/// byte in the SQL it points at (-1 when none). Read under the lock.
+pub(out) fn last_error(h: Handle) -> (Int, String, Int) {
+    unsafe {
+        const code = Int(sqlite3_extended_errcode(h.ptr))
+        (code, sqlite3_errmsg(h.ptr).text() ?? message_of(code), Int(sqlite3_error_offset(h.ptr)))
+    }
+}
+
+/// Prepares the first statement of `sql`. Gives it, `empty` for an empty
+/// one (`;`, or only comments), and how many bytes of `sql` it took, up
+/// to where the next statement starts. `owned` says whether dropping it
+/// finalizes it (see `Stmt`). Fails with the error as
+/// `last_error` gives it, read at once, before anything can reset it.
+/// `sql` is copied into memory this function owns, so SQLite's pointer
+/// to the rest stays valid while it is read.
+pub(out) fn prepare(h: Handle, sql: Bytes, owned: Bool) -> (Stmt, Int) ! (Int, String, Int)
+    require sql.len() < 2_147_483_647
+{
+    unsafe {
+        const n = sql.len()
+        const buf: Ptr<UInt8> = alloc(n + 1)
+        for i in 0..n {
+            buf.write(i, sql[i])
+        }
+        const out: Ptr<Ptr<UInt8>> = alloc(2)
+        const rc = Int(sqlite3_prepare_v2(h.ptr, buf, Int32(n), out, out + 1))
+        const error = if rc != 0 { last_error(h) } else { (0, "", -1) }
+        const p = out.read(0)
+        const tail = out.read(1)
+        const left = if tail == Ptr.from_int(0) { 0 } else { (tail.text() ?? "").bytes().len() }
+        free(out)
+        free(buf)
+        if rc != 0 {
+            fail (if error.0 != 0 { error.0 } else { rc }, error.1, error.2)
+        }
+        (Stmt(ptr: p, owned: owned), n - left)
+    }
+}
+
+/// How many parameters the statement takes: its highest `?N`.
+pub(out) fn parameters(s: Stmt) -> Int {
+    unsafe { Int(sqlite3_bind_parameter_count(s.ptr)) }
+}
+
+/// Binds parameter `i` (from 1). Each gives SQLite's result code.
+pub(out) fn bind_null(s: Stmt, i: Int) -> Int {
+    unsafe { Int(sqlite3_bind_null(s.ptr, Int32(i))) }
+}
+
+pub(out) fn bind_int(s: Stmt, i: Int, v: Int) -> Int {
+    unsafe { Int(sqlite3_bind_int64(s.ptr, Int32(i), v)) }
+}
+
+pub(out) fn bind_float(s: Stmt, i: Int, v: Float) -> Int {
+    unsafe { Int(sqlite3_bind_double(s.ptr, Int32(i), v)) }
+}
+
+/// Binds text: SQLite copies it (`SQLITE_TRANSIENT`), as Kavach's copy
+/// lasts only for the call.
+pub(out) fn bind_text(s: Stmt, i: Int, v: String) -> Int
+    require v.bytes().len() < 2_147_483_647
+{
+    const b = v.bytes()
+    unsafe { Int(sqlite3_bind_text(s.ptr, Int32(i), b, Int32(b.len()), Ptr.from_int(-1))) }
+}
+
+/// Binds a blob: SQLite copies it, as for text.
+pub(out) fn bind_blob(s: Stmt, i: Int, v: Bytes) -> Int
+    require v.len() < 2_147_483_647
+{
+    unsafe { Int(sqlite3_bind_blob(s.ptr, Int32(i), v, Int32(v.len()), Ptr.from_int(-1))) }
+}
+
+/// Runs the statement one step: `row()`, `done()`, or an error code.
+pub(out) fn step(s: Stmt) -> Int {
+    unsafe { Int(sqlite3_step(s.ptr)) }
+}
+
+pub(out) fn column_count(s: Stmt) -> Int {
+    unsafe { Int(sqlite3_column_count(s.ptr)) }
+}
+
+pub(out) fn column_name(s: Stmt, i: Int) -> String {
+    unsafe { sqlite3_column_name(s.ptr, Int32(i)).text() ?? "" }
+}
+
+/// The type a column was declared with, for a column read straight from a
+/// table; none for an expression.
+pub(out) fn column_decltype(s: Stmt, i: Int) -> String? {
+    unsafe { sqlite3_column_decltype(s.ptr, Int32(i)).text() }
+}
+
+/// The storage class of column `i` in the current row: `integer()`,
+/// `float()`, `text()`, `blob()`, or 5 for NULL.
+pub(out) fn column_type(s: Stmt, i: Int) -> Int {
+    unsafe { Int(sqlite3_column_type(s.ptr, Int32(i))) }
+}
+
+pub(out) fn column_int(s: Stmt, i: Int) -> Int {
+    unsafe { sqlite3_column_int64(s.ptr, Int32(i)) }
+}
+
+pub(out) fn column_float(s: Stmt, i: Int) -> Float {
+    unsafe { sqlite3_column_double(s.ptr, Int32(i)) }
+}
+
+/// The bytes of a text or blob column, whole: a zero byte inside stays.
+pub(out) fn column_bytes(s: Stmt, i: Int, as_blob: Bool) -> Bytes {
+    unsafe {
+        const p = if as_blob { sqlite3_column_blob(s.ptr, Int32(i)) } else { sqlite3_column_text(s.ptr, Int32(i)) }
+        const n = Int(sqlite3_column_bytes(s.ptr, Int32(i)))
+        if n == 0 or p == Ptr.from_int(0) {
+            return Bytes([])
+        }
+        p.bytes(n)
+    }
+}
+
+/// Rows the last statement changed, and the last row id inserted.
+pub(out) fn changes(h: Handle) -> Int {
+    unsafe { sqlite3_changes64(h.ptr) }
+}
+
+pub(out) fn last_rowid(h: Handle) -> Int {
+    unsafe { sqlite3_last_insert_rowid(h.ptr) }
+}
+
+/// Whether no transaction is open.
+pub(out) fn autocommit(h: Handle) -> Bool {
+    unsafe { sqlite3_get_autocommit(h.ptr) != 0 }
+}
+
+/// The SQLite library's version, as `3.54.1`.
+pub(out) fn version() -> String {
+    unsafe { sqlite3_libversion().text() ?? "" }
+}

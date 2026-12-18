@@ -1,0 +1,95 @@
+// Advice for SQLite's errors about names: the name an error is about, so
+// the mark can go under it when SQLite gives no position, and the name
+// the query most likely meant, read from the schema.
+
+use sql.fit
+use sqlite
+use sqlite.{Db, Query}
+
+/// The name SQLite's message is about: a table, column or function it
+/// can't find, or the word a syntax error is near. Qualified names give
+/// their last part, as that is what is misspelled most often.
+pub(out) fn named(message: String) -> String?
+    example named("no such table: ownrs") == "ownrs"
+    example named("no such table: main.ownrs") == "ownrs"
+    example named("no such column: o.mail") == "mail"
+    example named(`near "selec": syntax error`) == "selec"
+    example named("UNIQUE constraint failed: owners.email") == none
+{
+    for start in ["no such table: ", "no such column: ", "no such function: "] {
+        if message.starts_with(start) {
+            const parts = message[start.len():].split(".")
+            return parts[parts.len() - 1]
+        }
+    }
+    if message.starts_with(`near "`) {
+        const rest = message[6:]
+        if let end = rest.index_of(`"`) {
+            return rest[:end]
+        }
+    }
+    none
+}
+
+/// Where `name` is in `text`, as a character position; none when it
+/// isn't there as a whole word.
+pub(out) fn place(text: String, name: String) -> Int?
+    example place("email from owners", "email") == 0
+    example place("emails from owners", "email") == none
+{
+    // `fit.place` gives 0 for a name that isn't there: a space in front
+    // tells that from a name at the start.
+    const at = fit.place(" " + text, name)
+    if at > 0 { at - 1 } else { none }
+}
+
+/// The hint for a missing table or column: the closest name the schema
+/// has, and the names there are.
+pub(out) fn advice(missing: String, names: [String], what: String) -> String
+    example advice("ownrs", ["owners", "pets"], "tables") == `did you mean "owners"? The tables are: owners, pets`
+    example advice("x", [], "tables") == "there are no tables"
+{
+    if names.is_empty() {
+        return `there are no {what}`
+    }
+    let first: [String] = []
+    for n in names {
+        if first.len() == 12 {
+            first.push("…")
+            break
+        }
+        first.push(n)
+    }
+    const shown = first.join(", ")
+    if let n = fit.closest(missing, names) {
+        return `did you mean "{n}"? The {what} are: {shown}`
+    }
+    `the {what} are: {shown}`
+}
+
+extend Db {
+    /// A hint for SQLite's `message`, from the schema: empty when there
+    /// is none.
+    fn hint(self, message: String) -> String uses Fs {
+        const missing = named(message) ?? return ""
+        if message.starts_with("no such table: ") {
+            return advice(missing, self.names("select name from sqlite_schema where type in ('table', 'view') and name not like 'sqlite_%' order by name"), "tables")
+        }
+        if message.starts_with("no such column: ") {
+            return advice(missing, self.names("select distinct p.name from sqlite_schema s, pragma_table_info(s.name) p where s.type in ('table', 'view') order by p.name"), "columns")
+        }
+        ""
+    }
+
+    /// The first column of what `text` gives, as text; none on failure.
+    fn names(self, text: String) -> [String] uses Fs {
+        const rows = self.rows(Query.of(text)) catch _ => return []
+        let out: [String] = []
+        for r in rows {
+            for (_, v) in r.object() ?? {:} {
+                out.push(v.text() ?? "")
+            }
+        }
+        out
+    }
+}

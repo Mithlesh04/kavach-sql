@@ -1,0 +1,169 @@
+// The pool's rules, with numbered items instead of connections: opened
+// when first taken, reused, replaced when broken, never lost.
+
+type Down = Down
+
+/// What a fake driver did: items opened so far, items closed, and
+/// whether the next open fails.
+type Log {
+    opened: Shared<Int>
+    closed: Shared<[Int]>
+    failing: Shared<Bool>
+    working: Shared<Bool>
+}
+
+fn log() -> Log {
+    Log(opened: Shared(0), closed: Shared([]), failing: Shared(false), working: Shared(true))
+}
+
+/// A pool of `size` over `l`: items check as `l.working` says, and reset
+/// only while working too.
+fn over(l: Log, size: Int) -> Pool<Int, Down> {
+    make<Int, Down>(size, () => try opening(l), _ => l.working.get(), _ => l.working.get(), n => closing(l, n))
+}
+
+fn closing(l: Log, n: Int) {
+    let all = l.closed.get()
+    all.push(n)
+    l.closed.update(_ => all)
+}
+
+fn opening(l: Log) -> Int ! Down {
+    if l.failing.get() {
+        fail Down.Down
+    }
+    l.opened.update(n => n + 1)
+}
+
+test "an item is opened when first taken, and reused once given back" {
+    const l = log()
+    const p = over(l, 1)
+    const a = p.take() catch _ => panic("open failed")
+    p.give(a)
+    const b = p.take() catch _ => panic("open failed")
+    assert a == 1 and b == 1 and l.opened.get() == 1
+}
+
+test "an item that can't be reset is closed, and its slot opens a new one" {
+    const l = log()
+    const p = over(l, 1)
+    const a = p.take() catch _ => panic("open failed")
+    l.working.update(_ => false)
+    p.give(a)
+    l.working.update(_ => true)
+    const b = p.take() catch _ => panic("open failed")
+    assert l.closed.get() == [1] and b == 2
+}
+
+test "an idle item that fails its check is closed and replaced when taken" {
+    const l = log()
+    const p = over(l, 1)
+    p.give(p.take() catch _ => panic("open failed"))
+    l.working.update(_ => false)
+    const b = p.take() catch _ => panic("open failed")
+    assert l.closed.get() == [1] and b == 2
+}
+
+test "a failed open leaves the slot empty for the next take" {
+    const l = log()
+    const p = over(l, 1)
+    l.failing.update(_ => true)
+    const failed = p.take() catch _ => -1
+    l.failing.update(_ => false)
+    const a = p.take() catch _ => panic("open failed")
+    assert failed == -1 and a == 1
+}
+
+test "a discarded item is closed and its slot freed" {
+    const l = log()
+    const p = over(l, 1)
+    p.discard(p.take() catch _ => panic("open failed"))
+    const b = p.take() catch _ => panic("open failed")
+    assert l.closed.get() == [1] and b == 2
+}
+
+test "waiting for a slot gives up after its time when every item stays taken" {
+    const l = log()
+    const p = over(l, 1)
+    const _held = p.take() catch _ => panic("open failed")
+    const got = p.take_within(10.ms) catch _ => panic("open failed")
+    assert got == none
+}
+
+// Pools of more than one slot, and what holds across many takes.
+
+test "a pool opens one item per slot taken at once, and no more" {
+    const l = log()
+    const p = over(l, 3)
+    const a = p.take() catch _ => panic("open failed")
+    const b = p.take() catch _ => panic("open failed")
+    const c = p.take() catch _ => panic("open failed")
+    assert [a, b, c] == [1, 2, 3] and l.opened.get() == 3
+    assert (p.take_within(10.ms) catch _ => panic("open failed")) == none
+    p.give(b)
+    assert (p.take_within(10.ms) catch _ => panic("open failed")) == 2
+    assert l.opened.get() == 3 and l.closed.get() == []
+}
+
+test "each way an item leaves, one after another, on a pool of one" {
+    // (what happens to the item taken, what the next take gives)
+    const steps = [("give", 1), ("discard", 2), ("give broken", 3), ("give", 3), ("check fails", 4)]
+    const l = log()
+    const p = over(l, 1)
+    for (how, next) in steps {
+        const item = p.take() catch _ => panic("open failed")
+        if how == "discard" {
+            p.discard(item)
+        } else if how == "give broken" {
+            l.working.update(_ => false)
+            p.give(item)
+            l.working.update(_ => true)
+        } else {
+            p.give(item)
+        }
+        if how == "check fails" {
+            l.working.update(_ => false)
+        }
+        // A failed check replaces the idle item at this take.
+        const got = p.take() catch _ => panic("open failed")
+        l.working.update(_ => true)
+        p.give(got)
+        assert `after {how}: {got}` == `after {how}: {next}`
+    }
+    assert l.closed.get() == [1, 2, 3]
+}
+
+test "failed opens never use up slots" {
+    const l = log()
+    const p = over(l, 2)
+    l.failing.update(_ => true)
+    for _ in 0..5 {
+        const failed = p.take() catch _ => -1
+        assert failed == -1
+        assert (p.take_within(10.ms) catch _ => -1) == -1
+    }
+    l.failing.update(_ => false)
+    const a = p.take() catch _ => panic("open failed")
+    const b = p.take() catch _ => panic("open failed")
+    assert [a, b] == [1, 2]
+}
+
+fn borrow(p: Pool<Int, Down>, times: Int) -> Int ! Down {
+    for _ in 0..times {
+        p.give(try p.take())
+    }
+    times
+}
+
+test "tasks sharing a pool of two never open more than two items" {
+    const l = log()
+    const p = over(l, 2)
+    let tasks: [Task<Int>] = []
+    for _ in 0..4 {
+        tasks.push(spawn borrow(p, 25))
+    }
+    for t in tasks {
+        assert (t.wait() catch _ => 0) == 25
+    }
+    assert l.opened.get() <= 2 and l.closed.get() == []
+}

@@ -1,0 +1,277 @@
+// Running SQL on a `Db`: one statement with values (`exec`, `insert`,
+// `query`, `rows`), several without (`script`), and `check`, which
+// prepares a query and compares its columns with a record, without
+// running it. Each call holds the connection's lock from preparing to the
+// last row, so the error it reads is its own.
+
+use std.json
+use sql
+use sql.fit
+use sqlite
+use sqlite.{Db, SqliteError, Query, Script}
+use clib
+use clib.{Stmt}
+use lex
+use syntax
+use values
+use hints
+
+extend Query {
+    /// The SQL text.
+    fn raw(self) -> String {
+        self.text
+    }
+
+    /// The values of its `{…}`, in order.
+    fn values(self) -> [Json] {
+        self.params
+    }
+
+    /// A query from SQL this package wrote itself.
+    fn of(text: String) -> Query {
+        Query(text: text)
+    }
+}
+
+extend Script {
+    /// The SQL text.
+    fn raw(self) -> String {
+        self.text
+    }
+}
+
+extend Db {
+    /// Runs `sql` with `params` (`?1`, `?2`, …), after the values of its
+    /// own `{…}`, and gives how many rows it changed.
+    pub fn exec(self, sql: Query, params: [Json] = []) -> Int ! SqliteError uses Fs {
+        const _held = try self.begin()
+        const s = try self.prepared(sql.raw(), sql.values() + params)
+        const _reset = clib.using(s)
+        try self.finish(s, sql.raw())
+        clib.changes(self.handle)
+    }
+
+    /// Runs an INSERT and gives the row id of the row it inserted.
+    pub fn insert(self, sql: Query, params: [Json] = []) -> Int ! SqliteError uses Fs {
+        const _held = try self.begin()
+        const s = try self.prepared(sql.raw(), sql.values() + params)
+        const _reset = clib.using(s)
+        try self.finish(s, sql.raw())
+        clib.last_rowid(self.handle)
+    }
+
+    /// Runs `sql` with `params` and gives back its rows as `T`s, from the
+    /// columns of the same names. Columns `T` has no field for are
+    /// skipped: a migration that adds one breaks nothing.
+    pub fn query<T>(self, sql: Query, params: [Json] = []) -> [T] ! SqliteError uses Fs {
+        let out: [T] = []
+        for row in try self.rows(sql, params) {
+            out.push(json.decode_value<T>(row, unknown: JsonUnknown.Ignore) catch e => fail SqliteError.Decode(error: e))
+        }
+        out
+    }
+
+    /// Runs `sql` with `params` and gives back its rows as JSON objects.
+    pub fn rows(self, sql: Query, params: [Json] = []) -> [Json] ! SqliteError uses Fs {
+        const _held = try self.begin()
+        const s = try self.prepared(sql.raw(), sql.values() + params)
+        const _reset = clib.using(s)
+        // Read at the first row: a kept statement is prepared again when
+        // its tables changed, and `select *` may then have more columns.
+        let columns: [(String, String?)] = []
+        let out: [Json] = []
+        while true {
+            const rc = clib.step(s)
+            if rc == clib.done() {
+                clib.reset(s)
+                break
+            }
+            if rc != clib.row() {
+                fail self.failed(sql.raw(), rc)
+            }
+            if out.is_empty() {
+                columns = try unique(values.columns(s), sql.raw())
+            }
+            let row: {String: Json} = {:}
+            for (i, c) in columns.enumerate() {
+                row[c.0] = values.value(s, i, c.1) ?? fail SqliteError.Invalid(problems: [LiteralProblem(at: fit.place(sql.raw(), c.0), length: c.0.len().max(1), message: `column "{c.0}" holds text that isn't UTF-8`, hint: "read it as a blob: cast(… as blob)")])
+            }
+            out.push(json.of(row))
+        }
+        out
+    }
+
+    /// Runs the statements of `script` in order, stopping at the first
+    /// that fails. Statements before it stay done: run a script in a
+    /// transaction to have all or none.
+    pub fn script(self, script: Script) ! SqliteError uses Fs {
+        const problems = syntax.check_script(script.raw()).filter(p => not p.warning)
+        if not problems.is_empty() {
+            fail SqliteError.Invalid(problems: problems)
+        }
+        try self.run_script(script.raw())
+    }
+
+    /// The ways the result of `sql` doesn't fit `T`, found by preparing it,
+    /// without running it. Wrong tables and columns fail as they would
+    /// when run.
+    pub fn check<T>(self, sql: Query) -> [LiteralProblem] ! SqliteError uses Fs {
+        const _held = try self.begin()
+        const s = try self.statement(sql.raw(), false)
+        const columns = try unique(values.columns(s), sql.raw())
+        fit.compare(sql.raw(), columns.map(c => values.describe(c.0, c.1)), json.schema<T>())
+    }
+
+    /// Stops all use of the database: every later call fails with
+    /// `Closed`. The file closes when the last copy of this `Db` ends.
+    pub fn close(self) {
+        clib.close(self.handle)
+    }
+
+    /// Takes the connection's lock and starts the clock on the call's
+    /// statement. Refuses in a transaction that SQLite rolled back itself:
+    /// the statement would run outside it, and be kept.
+    fn begin(self) -> clib.Locked ! SqliteError {
+        const held = clib.lock(self.handle) ?? fail SqliteError.Closed
+        if self.began.get() and clib.autocommit(self.handle) {
+            fail SqliteError.Failed(code: 4, kind: sqlite.kind_of(4), message: "SQLite rolled back this transaction after an earlier error, so nothing more runs in it", at: none, hint: "let the earlier error end the transaction, then run it again")
+        }
+        clib.set_deadline(self.handle, self.timeout_ms)
+        held
+    }
+
+    /// Runs statements without values, one after another.
+    fn run_script(self, text: String) ! SqliteError uses Fs {
+        const _held = try self.begin()
+        const all = text.bytes()
+        let from = 0
+        while from < all.len() {
+            const rest = all[from:]
+            const (s, used) = clib.prepare(self.handle, rest, true) catch e => fail self.error_of(rest.text() ?? "", e)
+            if used <= 0 {
+                break
+            }
+            if not clib.empty(s) {
+                clib.set_deadline(self.handle, self.timeout_ms)
+                try self.finish(s, rest.text() ?? "")
+            }
+            from += used
+        }
+    }
+
+    /// `text` prepared as one statement, without values: kept from an
+    /// earlier call, or checked, prepared and kept. Not `kept`, it is
+    /// prepared afresh and not kept, as `check` needs: a kept statement's
+    /// columns are as they were when it was prepared.
+    fn statement(self, text: String, kept: Bool = true) -> Stmt ! SqliteError uses Fs {
+        if kept {
+            if let found = self.cache.get(text) {
+                clib.reset(found)
+                return found
+            }
+        }
+        const problems = syntax.check_sql(text).filter(p => not p.warning)
+        if not problems.is_empty() {
+            fail SqliteError.Invalid(problems: problems)
+        }
+        const all = text.bytes()
+        const (st, used) = clib.prepare(self.handle, all, not kept or not self.cache.keeps()) catch e => fail self.error_of(text, e)
+        if clib.empty(st) {
+            fail SqliteError.Invalid(problems: [LiteralProblem(at: 0, length: text.len().max(1), message: "the query is empty")])
+        }
+        const rest = all[used:].text() ?? ""
+        if not lex.significant(lex.lex(rest).tokens).is_empty() {
+            const at = text.len() - rest.len()
+            clib.discard(st)
+            fail SqliteError.Invalid(problems: [LiteralProblem(at: at, length: 1, message: "a second statement: SQLite would run only the first", hint: "run it as its own query, or use db.script for several")])
+        }
+        if kept and self.cache.keeps() {
+            self.cache.put(text, st)
+        }
+        st
+    }
+
+    /// `text` prepared as one statement, with `params` bound.
+    fn prepared(self, text: String, params: [Json]) -> Stmt ! SqliteError uses Fs {
+        const s = try self.statement(text)
+        const wanted = clib.parameters(s)
+        if wanted != params.len() {
+            fail SqliteError.Invalid(problems: [LiteralProblem(at: 0, length: 6, message: `the query takes {wanted} values, but {params.len()} were given`)])
+        }
+        for (i, v) in params.enumerate() {
+            if let why = values.unbindable(v) {
+                fail SqliteError.Invalid(problems: [LiteralProblem(at: 0, length: 6, message: `value {i + 1}: {why}`)])
+            }
+            const rc = values.bind(s, i + 1, v)
+            if rc != clib.ok() {
+                fail self.failed(text, rc)
+            }
+        }
+        s
+    }
+
+    /// Steps `s` until it is done, skipping any rows.
+    fn finish(self, s: Stmt, text: String) ! SqliteError uses Fs {
+        while true {
+            const rc = clib.step(s)
+            if rc == clib.done() {
+                clib.reset(s)
+                return
+            }
+            if rc != clib.row() {
+                fail self.failed(text, rc)
+            }
+        }
+    }
+
+    /// The connection's last error, for `text`: where in it SQLite points,
+    /// as a character position (or where the name it is about is), and
+    /// a hint from the schema.
+    fn failed(self, text: String, rc: Int) -> SqliteError uses Fs {
+        const (last, message, offset) = clib.last_error(self.handle)
+        self.error_of(text, (if last != 0 { last } else { rc }, message, offset))
+    }
+
+    /// SQLite's error `(code, message, byte offset)` for `text`.
+    fn error_of(self, text: String, error: (Int, String, Int)) -> SqliteError uses Fs {
+        const (code, message, offset) = error
+        const bytes = text.bytes()
+        let at: Int? = if offset >= 0 and offset <= bytes.len() { (bytes[:offset].text() ?? "").len() } else { none }
+        if at == none {
+            if let name = hints.named(message) {
+                at = hints.place(text, name)
+            }
+        }
+        if code % 256 == clib.interrupted() {
+            return SqliteError.Failed(code: code, kind: "interrupt", message: `the statement ran longer than its timeout ({self.timeout_ms} ms)`, at: none, hint: "make it faster (an index?), or raise Options.timeout")
+        }
+        SqliteError.Failed(code: code, kind: sqlite.kind_of(code), message: sql.clean(message), at: at, hint: self.hint(message))
+    }
+}
+
+/// The columns, refused when two have one name: a row would keep only
+/// the last.
+fn unique(columns: [(String, String?)], text: String) -> [(String, String?)] ! SqliteError {
+    let seen: Set<String> = Set.capacity(columns.len())
+    for c in columns {
+        if seen.contains(c.0) {
+            fail SqliteError.Invalid(problems: [LiteralProblem(at: fit.place(text, c.0), length: c.0.len().max(1), message: `two columns are named "{c.0}": a row would keep only the last`, hint: "rename one with `as`")])
+        }
+        seen.add(c.0)
+    }
+    columns
+}
+
+/// How long the word at character `at` of `text` is, for the mark under
+/// it; 1 when no word starts there.
+pub(out) fn word_at(text: String, at: Int) -> Int
+    example word_at("select x from nowhere", 14) == 7
+    example word_at("select x", 99) == 1
+{
+    for t in lex.lex(text).tokens {
+        if t.at == at {
+            return t.text.len().max(1)
+        }
+    }
+    1
+}

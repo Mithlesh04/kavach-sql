@@ -1,0 +1,136 @@
+// The lexer, token by token: text, blobs, quoted names, comments,
+// numbers, parameters, keywords and operators, and what never ends.
+
+/// The tokens of `sql` that aren't spaces, as (kind, text).
+fn shape(sql: String) -> [(TokenKind, String)] {
+    lex(sql).tokens.filter(t => t.kind != TokenKind.Space).map(t => (t.kind, t.text))
+}
+
+test "each kind of token, alone and next to others" {
+    const cases: [(String, [(TokenKind, String)])] = [
+        // Text: '' is a quote inside; no backslash escapes; no comments inside.
+        ("'it''s'", [(TokenKind.Text, "'it''s'")]),
+        ("''", [(TokenKind.Text, "''")]),
+        ("'a' 'b'", [(TokenKind.Text, "'a'"), (TokenKind.Text, "'b'")]),
+        ("'a -- b /* c'", [(TokenKind.Text, "'a -- b /* c'")]),
+        ("'a\' b", [(TokenKind.Text, "'a\'"), (TokenKind.Name, "b")]),
+        ("'é世'", [(TokenKind.Text, "'é世'")]),
+        // Blobs: x or X right before the quote.
+        ("x'00ff'", [(TokenKind.Blob, "x'00ff'")]),
+        ("X'AB'", [(TokenKind.Blob, "X'AB'")]),
+        ("x''", [(TokenKind.Blob, "x''")]),
+        ("x 'a'", [(TokenKind.Name, "x"), (TokenKind.Text, "'a'")]),
+        ("xx'00'", [(TokenKind.Name, "xx"), (TokenKind.Text, "'00'")]),
+        // Quoted names: "", [ ] and backticks; "" and `` are one inside.
+        (`"a""b"`, [(TokenKind.QuotedName, `"a""b"`)]),
+        (`"select"`, [(TokenKind.QuotedName, `"select"`)]),
+        ("[a b]", [(TokenKind.QuotedName, "[a b]")]),
+        ("[a]]", [(TokenKind.QuotedName, "[a]"), (TokenKind.Punct, "]")]),
+        ("[a;b]", [(TokenKind.QuotedName, "[a;b]")]),
+        (`\`a\`\`b\``, [(TokenKind.QuotedName, `\`a\`\`b\``)]),
+        // Comments: -- to the end of the line; /* */ that doesn't nest.
+        ("-- c", [(TokenKind.Comment, "-- c")]),
+        (`a -- c\nb`, [(TokenKind.Name, "a"), (TokenKind.Comment, "-- c"), (TokenKind.Name, "b")]),
+        ("/**/", [(TokenKind.Comment, "/**/")]),
+        ("/* a /* b */ c", [(TokenKind.Comment, "/* a /* b */"), (TokenKind.Name, "c")]),
+        (`/* a\nb */x`, [(TokenKind.Comment, `/* a\nb */`), (TokenKind.Name, "x")]),
+        ("a-b", [(TokenKind.Name, "a"), (TokenKind.Operator, "-"), (TokenKind.Name, "b")]),
+        ("a/b", [(TokenKind.Name, "a"), (TokenKind.Operator, "/"), (TokenKind.Name, "b")]),
+        // Numbers.
+        ("1", [(TokenKind.Number, "1")]),
+        ("1.5", [(TokenKind.Number, "1.5")]),
+        (".5", [(TokenKind.Number, ".5")]),
+        ("1.", [(TokenKind.Number, "1.")]),
+        ("1e3", [(TokenKind.Number, "1e3")]),
+        ("0x1F", [(TokenKind.Number, "0x1F")]),
+        ("0XFF", [(TokenKind.Number, "0XFF")]),
+        ("1_000", [(TokenKind.Number, "1_000")]),
+        ("-1", [(TokenKind.Operator, "-"), (TokenKind.Number, "1")]),
+        ("a.b", [(TokenKind.Name, "a"), (TokenKind.Punct, "."), (TokenKind.Name, "b")]),
+        // Parameters.
+        ("?", [(TokenKind.Param, "?")]),
+        ("?12", [(TokenKind.Param, "?12")]),
+        ("??", [(TokenKind.Param, "?"), (TokenKind.Param, "?")]),
+        (":a1", [(TokenKind.Param, ":a1")]),
+        ("@who", [(TokenKind.Param, "@who")]),
+        ("$who", [(TokenKind.Param, "$who")]),
+        ("$1", [(TokenKind.Param, "$1")]),
+        ("$a$b", [(TokenKind.Param, "$a$b")]),
+        (": a", [(TokenKind.Punct, ":"), (TokenKind.Name, "a")]),
+        // Keywords in any case; names around them.
+        ("SELECT", [(TokenKind.Keyword, "SELECT")]),
+        ("Select", [(TokenKind.Keyword, "Select")]),
+        ("selected", [(TokenKind.Name, "selected")]),
+        ("_select", [(TokenKind.Name, "_select")]),
+        ("a$b", [(TokenKind.Name, "a$b")]),
+        ("naïve", [(TokenKind.Name, "naïve")]),
+        ("日本", [(TokenKind.Name, "日本")]),
+        // Operators run together; brackets and commas each alone.
+        ("a<>b", [(TokenKind.Name, "a"), (TokenKind.Operator, "<>"), (TokenKind.Name, "b")]),
+        ("a||b", [(TokenKind.Name, "a"), (TokenKind.Operator, "||"), (TokenKind.Name, "b")]),
+        ("a>=b", [(TokenKind.Name, "a"), (TokenKind.Operator, ">="), (TokenKind.Name, "b")]),
+        ("(a,b);", [(TokenKind.Punct, "("), (TokenKind.Name, "a"), (TokenKind.Punct, ","), (TokenKind.Name, "b"), (TokenKind.Punct, ")"), (TokenKind.Punct, ";")]),
+    ]
+    for (sql, want) in cases {
+        assert shape(sql) == want
+        assert lex(sql).problems.is_empty()
+    }
+}
+
+test "what never ends is a problem at its start" {
+    const cases = [
+        ("'open", 0, "this text is never closed"),
+        ("select 'a''", 7, "this text is never closed"),
+        (`select "open`, 7, "this quoted name is never closed"),
+        ("select [open", 7, "this [name] is never closed"),
+        ("select `open", 7, "this `name` is never closed"),
+        ("select x'0", 7, "this blob is never closed"),
+        ("select 1 /* open", 9, "this comment is never closed"),
+        ("select 'é', 'x", 12, "this text is never closed"),
+    ]
+    for (sql, at, message) in cases {
+        const problems = lex(sql).problems
+        assert `{sql}: {problems.map(p => (p.at, p.message))}` == `{sql}: {[(at, message)]}`
+        // The rest of the text is one last token.
+        const last = lex(sql).tokens[lex(sql).tokens.len() - 1]
+        assert `{sql}: {last.at}, {last.text}` == `{sql}: {at}, {sql[at:]}`
+    }
+}
+
+test "the tokens hold every character once, in order, at their places" {
+    const sqls = [
+        `select a, 'b''c', x'00', [d e], \`f\`, "g" from t where h = ?1 -- end`,
+        `insert into t values (:a, @b, $c, ?, 1.5, .5, 0x1F) /* c */;`,
+        "select 'é世🙂', naïve from t",
+        "'open",
+        "",
+        `  \t\n  `,
+    ]
+    for sql in sqls {
+        let at = 0
+        let joined = ""
+        for t in lex(sql).tokens {
+            assert `{sql}: {t.at}` == `{sql}: {at}`
+            at += t.text.len()
+            joined += t.text
+        }
+        assert joined == sql
+    }
+}
+
+test "spaces, tabs, new lines, carriage returns and form feeds are spaces" {
+    const tokens = lex(`a \t\r\n\u{c}b`).tokens
+    assert tokens.map(t => t.kind) == [TokenKind.Name, TokenKind.Space, TokenKind.Name]
+}
+
+test "significant drops spaces and comments only" {
+    const kinds = significant(lex("select /* c */ a -- d").tokens).map(t => t.kind)
+    assert kinds == [TokenKind.Keyword, TokenKind.Name]
+}
+
+test "every keyword is lower case and listed once" {
+    const words = keywords()
+    for w in words {
+        assert `{w}: {w == w.lower()}, {words.filter(x => x == w).len()}` == `{w}: true, 1`
+    }
+}

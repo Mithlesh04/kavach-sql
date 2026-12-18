@@ -1,0 +1,220 @@
+// Values in every combination: each storage class read into each field
+// type, NULL into optional and plain fields, each kind of Kavach value
+// bound and read back, each declared type's affinity, and `check` of
+// each declared type against each field type.
+
+use std.json
+use sqlite
+use sqlite.{sql, script, Db, SqliteError, Query}
+use check.{expect}
+
+type AsInt {
+    v: Int
+}
+
+type AsFloat {
+    v: Float
+}
+
+type AsText {
+    v: String
+}
+
+type AsBool {
+    v: Bool
+}
+
+type AsBytes {
+    v: Bytes
+}
+
+type MaybeInt {
+    v: Int?
+}
+
+type MaybeFloat {
+    v: Float?
+}
+
+type MaybeText {
+    v: String?
+}
+
+type MaybeBool {
+    v: Bool?
+}
+
+type MaybeBytes {
+    v: Bytes?
+}
+
+/// Whether the row `select ?1 as v`, with `p` bound, reads into a `T`.
+fn fits<T>(db: Db, p: Json) -> Bool uses Fs {
+    const _ = db.query<T>(sql"select ?1 as v", [p]) catch _ => return false
+    true
+}
+
+/// Which of Int, Float, String, Bool and Bytes the value fits, plain and
+/// optional.
+fn fitting(db: Db, p: Json) -> ([Bool], [Bool]) uses Fs {
+    const plain = [fits<AsInt>(db, p), fits<AsFloat>(db, p), fits<AsText>(db, p), fits<AsBool>(db, p), fits<AsBytes>(db, p)]
+    const maybe = [fits<MaybeInt>(db, p), fits<MaybeFloat>(db, p), fits<MaybeText>(db, p), fits<MaybeBool>(db, p), fits<MaybeBytes>(db, p)]
+    (plain, maybe)
+}
+
+pub fn run() ! SqliteError uses Fs, Console {
+    const db = try sqlite.open(":memory:")
+    try storage(db)
+    try bound(db)
+    try affinity(db)
+    try booleans(db)
+    try checks(db)
+    db.close()
+    print("matrix: storage classes × field types, values bound, affinities, check")
+}
+
+/// Each storage class, and NULL, read into each field type. The order
+/// of the lists: Int, Float, String, Bool, Bytes.
+fn storage(db: Db) ! SqliteError uses Fs {
+    const t = true
+    const f = false
+    const cases: [(String, Json, String, [Bool])] = [
+        ("an integer", json.of(7), "integer", [t, t, f, f, f]),
+        ("a negative integer", json.of(-7), "integer", [t, t, f, f, f]),
+        ("a real", json.of(1.5), "real", [f, t, f, f, f]),
+        ("text", json.of("!!"), "text", [f, f, t, f, f]),
+        ("text that is base64", json.of("aGk="), "text", [f, f, t, f, t]),
+        ("a blob", sqlite.blob(Bytes([0x68, 0x69])), "blob", [f, f, t, f, t]),
+        ("true, stored as 1", json.of(true), "integer", [t, t, f, f, f]),
+        ("false, stored as 0", json.of(false), "integer", [t, t, f, f, f]),
+        ("NULL", json.of(none), "null", [f, f, f, f, f]),
+    ]
+    for (name, p, class, plain) in cases {
+        const kinds = try db.rows(sql"select typeof(?1) as t", [p])
+        expect(kinds[0] == json.of({"t": json.of(class)}), `{name} is stored as {class}: {kinds[0]}`)
+        const (got, maybe) = fitting(db, p)
+        expect(got == plain, `{name} into Int, Float, String, Bool, Bytes: {got}, wanted {plain}`)
+        const want_maybe = if class == "null" { [t, t, t, t, t] } else { plain }
+        expect(maybe == want_maybe, `{name} into optional fields: {maybe}, wanted {want_maybe}`)
+    }
+
+    // What each one reads back as, where it fits.
+    const i = try db.query<AsInt>(sql"select ?1 as v", [json.of(7)])
+    const fl = try db.query<AsFloat>(sql"select ?1 as v", [json.of(7)])
+    const s = try db.query<AsText>(sql"select ?1 as v", [sqlite.blob(Bytes([0x68, 0x69]))])
+    const b = try db.query<AsBytes>(sql"select ?1 as v", [sqlite.blob(Bytes([0x68, 0x69]))])
+    const from_text = try db.query<AsBytes>(sql"select ?1 as v", [json.of("aGk=")])
+    expect(i[0].v == 7 and fl[0].v.near(7.0), "an integer reads as Int 7 and Float 7.0")
+    expect(s[0].v == "aGk=" and b[0].v == Bytes([0x68, 0x69]) and from_text[0].v == Bytes([0x68, 0x69]), "a blob reads as base64 text and as Bytes; base64 text as Bytes too")
+    const nones = try db.query<MaybeInt>(sql"select ?1 as v", [json.of(none)])
+    expect(nones[0].v == none, "NULL reads as none")
+}
+
+/// Each kind of value bound, then read back as it was stored.
+fn bound(db: Db) ! SqliteError uses Fs {
+    const cases: [(String, Json, String, Json)] = [
+        ("zero", json.of(0), "integer", json.of(0)),
+        ("a negative", json.of(-42), "integer", json.of(-42)),
+        ("a big float", json.of(1e300), "real", json.of(1e300)),
+        ("a small float", json.of(-2.5e-300), "real", json.of(-2.5e-300)),
+        ("a float with no fraction", json.of(2.0), "real", json.of(2.0)),
+        ("empty text", json.of(""), "text", json.of("")),
+        ("Unicode text", json.of("é世🙂"), "text", json.of("é世🙂")),
+        ("text that looks like a number", json.of("12"), "text", json.of("12")),
+        ("text that looks like base64", json.of("AP8Q"), "text", json.of("AP8Q")),
+        ("true", json.of(true), "integer", json.of(1)),
+        ("false", json.of(false), "integer", json.of(0)),
+        ("none", json.of(none), "null", json.of(none)),
+        ("an empty blob", sqlite.blob(Bytes([])), "blob", json.of("")),
+        ("a blob of one zero byte", sqlite.blob(Bytes([0])), "blob", json.of("AA==")),
+        ("a blob of every byte", sqlite.blob(Bytes([0, 127, 128, 255])), "blob", json.of("AH+A/w==")),
+    ]
+    for (name, p, class, back) in cases {
+        const rows = try db.rows(sql"select ?1 as v, typeof(?1) as t", [p])
+        expect(rows[0] == json.of({"v": back, "t": json.of(class)}), `{name}: bound and read back as {rows[0]}`)
+    }
+
+    // The same values through a table, in one row of every kind.
+    try db.script(script"create table kinds (i, r, t, b, n)")
+    const _ = try db.exec(sql"insert into kinds values (?1, ?2, ?3, ?4, ?5)", [json.of(9), json.of(0.5), json.of("x"), sqlite.blob(Bytes([1])), json.of(none)])
+    const row = try db.rows(sql"select i, r, t, b, n, typeof(i) || typeof(r) || typeof(t) || typeof(b) || typeof(n) as k from kinds")
+    expect(row[0] == json.of({"i": json.of(9), "r": json.of(0.5), "t": json.of("x"), "b": json.of("AQ=="), "n": json.of(none), "k": json.of("integerrealtextblobnull")}), `a row of every kind: {row[0]}`)
+}
+
+/// What each declared type's affinity makes of each value stored in it.
+fn affinity(db: Db) ! SqliteError uses Fs {
+    try db.script(script"create table aff (i integer, r real, t text, b blob, n numeric, f boolean, x)")
+    // (the value, then how each of i, r, t, b, n, f, x stores it)
+    const cases: [(String, Json, [String])] = [
+        ("text '12'", json.of("12"), ["integer", "real", "text", "text", "integer", "integer", "text"]),
+        ("text '1.5'", json.of("1.5"), ["real", "real", "text", "text", "real", "real", "text"]),
+        ("text 'abc'", json.of("abc"), ["text", "text", "text", "text", "text", "text", "text"]),
+        ("integer 12", json.of(12), ["integer", "real", "text", "integer", "integer", "integer", "integer"]),
+        ("real 1.5", json.of(1.5), ["real", "real", "text", "real", "real", "real", "real"]),
+        ("real 2.0", json.of(2.0), ["integer", "real", "text", "real", "integer", "integer", "real"]),
+        ("a blob", sqlite.blob(Bytes([1, 2])), ["blob", "blob", "blob", "blob", "blob", "blob", "blob"]),
+        ("NULL", json.of(none), ["null", "null", "null", "null", "null", "null", "null"]),
+    ]
+    for (name, p, classes) in cases {
+        const id = try db.insert(sql"insert into aff values (?1, ?1, ?1, ?1, ?1, ?1, ?1)", [p])
+        const got = try db.rows(sql"select typeof(i) as i, typeof(r) as r, typeof(t) as t, typeof(b) as b, typeof(n) as n, typeof(f) as f, typeof(x) as x from aff where rowid = ?1", [json.of(id)])
+        const want = json.of({"i": json.of(classes[0]), "r": json.of(classes[1]), "t": json.of(classes[2]), "b": json.of(classes[3]), "n": json.of(classes[4]), "f": json.of(classes[5]), "x": json.of(classes[6])})
+        expect(got[0] == want, `{name} in each affinity: {got[0]}`)
+    }
+}
+
+/// A column declared BOOLEAN: whole numbers read as true and false;
+/// anything else stays as it was stored.
+fn booleans(db: Db) ! SqliteError uses Fs {
+    try db.script(script"create table flags (f boolean)")
+    // (the value stored, what it reads back as, whether it fits Bool, Int)
+    const cases: [(Json, Json, Bool, Bool)] = [
+        (json.of(1), json.of(true), true, false),
+        (json.of(0), json.of(false), true, false),
+        (json.of(2), json.of(true), true, false),
+        (json.of(-1), json.of(true), true, false),
+        (json.of(true), json.of(true), true, false),
+        (json.of(false), json.of(false), true, false),
+        (json.of(1.5), json.of(1.5), false, false),
+        (json.of("yes"), json.of("yes"), false, false),
+        (json.of(none), json.of(none), false, false),
+    ]
+    for (p, back, as_bool, as_int) in cases {
+        const id = try db.insert(sql"insert into flags values (?1)", [p])
+        const rows = try db.rows(sql"select f from flags where rowid = ?1", [json.of(id)])
+        expect(rows[0] == json.of({"f": back}), `{p} in a BOOLEAN column reads back as {rows[0]}`)
+        const b = db.query<AsBool>(sql"select f as v from flags where rowid = ?1", [json.of(id)]) catch _ => []
+        const n = db.query<AsInt>(sql"select f as v from flags where rowid = ?1", [json.of(id)]) catch _ => []
+        expect((not b.is_empty()) == as_bool and (not n.is_empty()) == as_int, `{p} in a BOOLEAN column into Bool: {not b.is_empty()}, into Int: {not n.is_empty()}`)
+    }
+    const maybe = try db.query<MaybeBool>(sql"select f as v from flags where f is null")
+    expect(maybe.len() == 1 and maybe[0].v == none, "NULL in a BOOLEAN column reads as none")
+}
+
+/// Whether `check` finds `q`'s column fit for a `T`: no errors.
+fn clean<T>(db: Db, q: Query) -> Bool ! SqliteError uses Fs {
+    (try db.check<T>(q)).filter(p => not p.warning).is_empty()
+}
+
+/// `check` of each declared type against each field type, unrun.
+fn checks(db: Db) ! SqliteError uses Fs {
+    const t = true
+    const f = false
+    // (the column, its query, then fits Int, Float, String, Bool, Bytes)
+    const cases: [(String, Query, [Bool])] = [
+        ("integer", sql"select i as v from aff", [t, t, f, f, f]),
+        ("real", sql"select r as v from aff", [f, t, f, f, f]),
+        ("text", sql"select t as v from aff", [f, f, t, f, f]),
+        ("blob", sql"select b as v from aff", [f, f, t, f, t]),
+        ("numeric", sql"select n as v from aff", [t, t, t, t, t]),
+        ("boolean", sql"select f as v from aff", [f, f, f, t, f]),
+        ("no type", sql"select x as v from aff", [t, t, t, t, t]),
+        ("an expression", sql"select i + 1 as v from aff", [t, t, t, t, t]),
+    ]
+    for (name, q, want) in cases {
+        const got = [try clean<AsInt>(db, q), try clean<AsFloat>(db, q), try clean<AsText>(db, q), try clean<AsBool>(db, q), try clean<AsBytes>(db, q)]
+        expect(got == want, `check: a {name} column into Int, Float, String, Bool, Bytes: {got}, wanted {want}`)
+        const maybe = [try clean<MaybeInt>(db, q), try clean<MaybeFloat>(db, q), try clean<MaybeText>(db, q), try clean<MaybeBool>(db, q), try clean<MaybeBytes>(db, q)]
+        expect(maybe == want, `check: a {name} column into optional fields: {maybe}, wanted {want}`)
+    }
+}

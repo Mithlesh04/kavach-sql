@@ -1,0 +1,147 @@
+// Valid SQLite the checks must accept, and mistakes they must catch.
+
+test "valid SQLite passes" {
+    const good = [
+        "select * from notes where id = ?",
+        "insert into notes (a, b) values (?, ?)",
+        `select ';' as semi, [odd; name], \`tick\`, "quoted" from notes -- a; comment`,
+        "select 1; ",
+        "select :who, @who, $who, :who",
+        "select x'00ff', 0x1F, 1.5e3, 1.5e-3, 2E+10, .5, 1_000, 5.",
+        "create trigger t after update on notes begin update log set n = case when new.a > 0 then 1 else 0 end; delete from tmp; end",
+        "select a /* no ; nesting */ from b",
+    ]
+    for sql in good {
+        if not check_sql(sql).filter(p => not p.warning).is_empty() {
+            panic(`refused valid SQLite: {sql}`)
+        }
+    }
+}
+
+test "each mistake is caught at its place" {
+    assert check_sql("select 1; drop table notes")[0].at == 10
+    assert check_sql("select ?1, ?3")[0].message.contains("?2")
+    assert check_sql("select ?40000")[0].message.contains("?40000")
+    assert check_sql("select $1")[0].hint.contains("?1")
+    assert check_sql("select (1")[0].at == 7
+    assert check_sql("select x'00")[0].message.contains("blob")
+    assert check_sql("select [open")[0].message.contains("[name]")
+}
+
+test "mixing ? with numbered parameters is a warning" {
+    const problems = check_sql("select ?, ?2")
+    assert problems.len() == 1 and problems[0].warning
+}
+
+// More of each: what passes, what is refused and where, scripts, and
+// how many values a query takes.
+
+test "more valid SQLite passes, with no warnings" {
+    const good = [
+        "select 1;;",
+        "select 1; -- trailing",
+        "select 1; /* trailing */",
+        `select 1\n;\n`,
+        "select 1 -- ; select 2",
+        "select ?1, ?2, ?1",
+        "select ?, ?",
+        "select :a, :b, :a",
+        "select @a, ?2",
+        "select $who",
+        `select '(', ')', [)], "("`,
+        "with x as (select 1) select * from x",
+        "begin transaction",
+        "create trigger t after insert on a begin select 1; end;",
+        "create trigger t before delete on a begin select case when 1 then case when 2 then 3 end end; delete from b; end",
+        "select ((1 + 2) * (3))",
+    ]
+    for sql in good {
+        assert `{sql}: {check_sql(sql).map(p => p.message)}` == `{sql}: []`
+    }
+}
+
+test "each mistake, at its place, with its message" {
+    // (SQL, where each error is, what the first one says)
+    const bad = [
+        (`select 1\u{0}`, [8], "the query holds a NUL character"),
+        ("", [0], "the query is empty"),
+        ("   ", [0], "the query is empty"),
+        ("-- only a comment", [0], "the query is empty"),
+        ("/* c */", [0], "the query is empty"),
+        ("select 1; select 2", [10], "a second statement"),
+        (`select 1; -- c\nselect 2`, [15], "a second statement"),
+        ("select 1; select 2; select 3", [10], "a second statement"),
+        ("select (1", [7], "this ( is never closed"),
+        ("select 1)", [8], "this ) closes nothing"),
+        ("select ((1)", [7], "this ( is never closed"),
+        ("select )(", [7, 8], "this ) closes nothing"),
+        ("select ?0", [7], "?0 isn't a parameter"),
+        ("select ?32767", [7], "?32767 isn't a parameter"),
+        ("select ?1, ?3", [11], "?2 is never used, but ?3 is"),
+        ("select ?2", [7], "?1 is never used, but ?2 is"),
+        ("select ?32766", [7], "32765 numbers below ?32766 are never used, ?1 first"),
+        ("select 12abc", [7], "12abc isn't a number or a name"),
+        ("select :a, ?3", [11], "?2 is never used, but ?3 is"),
+        ("select $1", [7], "$1 is PostgreSQL's way"),
+        ("select $2", [7], "$2 is PostgreSQL's way"),
+        ("select 'a", [7], "this text is never closed"),
+        ("select 1; select 'a", [17, 10], "this text is never closed"),
+    ]
+    for (sql, ats, first) in bad {
+        const errors = check_sql(sql).filter(p => not p.warning)
+        assert `{sql}: {errors.map(p => p.at)}` == `{sql}: {ats}`
+        assert `{sql}: {errors[0].message.starts_with(first)}` == `{sql}: true`
+    }
+}
+
+test "the hints say what to write instead" {
+    assert check_sql("select $2")[0].hint == "write ?2"
+    assert check_sql("select (1")[0].hint == "add its )"
+    assert check_sql("select 1; select 2")[0].hint.contains("db.script")
+    assert check_sql("select ?2")[0].hint.contains("none skipped")
+}
+
+test "? mixed with names or numbers is a warning at the first parameter" {
+    for sql in ["select ?, ?2", "select :a, ?", "select ?, :a", "select @x, ?"] {
+        const problems = check_sql(sql)
+        assert `{sql}: {problems.map(p => (p.at, p.warning))}` == `{sql}: {[(7, true)]}`
+    }
+}
+
+test "scripts take several statements, and no parameters" {
+    for sql in ["create table a (x); insert into a values (1);", "begin; commit;", `-- c\nselect 1`, "select ';'; select 2"] {
+        assert `{sql}: {check_script(sql).map(p => p.message)}` == `{sql}: []`
+    }
+    const bad = [
+        ("select ?1; select :a", [7, 18], "a script takes no parameters"),
+        ("select 'x", [7], "this text is never closed"),
+        ("select (1; select 2", [7], "this ( is never closed"),
+        ("", [0], "the script is empty"),
+        ("  -- nothing", [0], "the script is empty"),
+        (`select 1;\u{0}`, [9], "the script holds a NUL character"),
+    ]
+    for (sql, ats, first) in bad {
+        const problems = check_script(sql)
+        assert `{sql}: {problems.map(p => p.at)}` == `{sql}: {ats}`
+        assert `{sql}: {problems[0].message}` == `{sql}: {first}`
+    }
+}
+
+test "how many values a query takes, as SQLite numbers them" {
+    const cases = [
+        ("select ?1, ?3", 3),
+        ("select ?, ?", 2),
+        ("select ?3, ?", 4),
+        ("select :a, :b, :a", 2),
+        ("select :a, ?1", 1),
+        ("select @a, :a", 2),
+        ("select $a, $a", 1),
+        ("select ?32766", 32_766),
+        (`select '?1', [?2], "?3"`, 0),
+        ("select ?1 -- ?2", 1),
+        ("select 1 /* ?9 */", 0),
+    ]
+    for (sql, n) in cases {
+        assert `{sql}: {params(sql)}` == `{sql}: {n}`
+    }
+}

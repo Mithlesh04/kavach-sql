@@ -1,0 +1,66 @@
+// Errors: wrong tables and columns pointed at in the SQL, constraints
+// named by their codes, and mistakes refused before preparing.
+
+use std.json
+use std.time
+use sqlite
+use sqlite.{sql, script, Db, SqliteError, Query, Options}
+use check.{expect, fails}
+
+pub fn run(db: Db) ! SqliteError uses Fs, Console {
+    try db.script(script"create table owners (id integer primary key, email text not null unique); create table pets (id integer primary key, owner integer not null references owners (id))")
+    const _ = try db.exec(sql"insert into owners (email) values (?1)", [json.of("a@example.com")])
+
+    // A wrong table: SQLite's message, and the mark under the name.
+    const missing = sql"select id from ownrs"
+    const e = failure(() => try db.rows(missing))
+    const shown = sqlite.explain_error(e, missing)
+    expect(shown.contains("no such table: ownrs") and shown.contains("               ^^^^^") and shown.contains(`did you mean "owners"?`), `a wrong table is marked: {shown}`)
+    const column = sql"select id, mail from owners"
+    const shown2 = sqlite.explain_error(failure(() => try db.rows(column)), column)
+    expect(shown2.contains("no such column: mail") and shown2.contains("           ^^^^") and shown2.contains(`did you mean "email"?`), `a wrong column is marked: {shown2}`)
+
+    // Constraints, by SQLite's extended codes.
+    expect(code(failure(() => try db.exec(sql"insert into owners (email) values (?1)", [json.of("a@example.com")]))) == 2067, "UNIQUE is 2067")
+    expect(code(failure(() => try db.exec(sql"insert into owners (email) values (null)"))) == 1299, "NOT NULL is 1299")
+    expect(code(failure(() => try db.exec(sql"insert into pets (owner) values (?1)", [json.of(42)]))) == 787, "foreign keys are on: 787")
+
+    // Refused before preparing: SQL known only at run time, checked too.
+    fails(() => try db.exec(sqlite.dynamic("select 1; drop table owners")), "second statement")
+    fails(() => try db.exec(sqlite.dynamic("select 'open")), "never closed")
+    fails(() => try db.exec(sqlite.dynamic("selec 1")), "syntax error")
+    fails(() => try db.exec(sqlite.dynamic("   ")), "empty")
+    fails(() => try db.exec(sql"select ?1, ?2", [json.of(1)]), "takes 2 values, but 1")
+    fails(() => try db.exec(sql"select ?1", [json.of([1, 2])]), "list or object")
+    fails(() => try db.rows(sql"select 1 as a, 2 as a"), "two columns are named")
+    fails(() => try db.query<Wrongly>(sql"select 'x' as n"), "Decode")
+    // A statement past its timeout is stopped; the connection goes on.
+    const slow = try sqlite.open(":memory:", Options(timeout: 200.ms))
+    const started = time.monotonic_ms()
+    fails(() => try slow.rows(sql"with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) as n from c"), "longer than its timeout")
+    const took = time.monotonic_ms() - started
+    expect(took >= 150 and took < 5_000, `stopped near its timeout: {took} ms`)
+    expect((try slow.rows(sql"select 1 as one")).len() == 1, "the connection goes on after a timeout")
+
+    print(shown)
+    print(shown2)
+    print("errors: marked in the SQL, constraints by code, mistakes refused early, timeouts")
+}
+
+type Wrongly {
+    n: Int
+}
+
+/// The error `f` fails with; panics when it succeeds.
+fn failure<T>(f: fn() -> T ! SqliteError uses Fs) -> SqliteError uses Fs {
+    const _ = f() catch e => return e
+    panic("failed: expected an error, but it succeeded")
+}
+
+/// The extended code of a `Failed` error, or -1.
+fn code(e: SqliteError) -> Int {
+    match e {
+        SqliteError.Failed(code, _, _, _, _) => code,
+        _ => -1,
+    }
+}

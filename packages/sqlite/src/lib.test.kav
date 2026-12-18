@@ -1,0 +1,48 @@
+// The package's pure functions: result codes named, the word under a mark,
+// and mistakes shown under the SQL.
+
+test "each result code's primary part is named" {
+    const cases = [
+        (0, "ok"), (1, "error"), (5, "busy"), (517, "busy"), (6, "locked"), (8, "readonly"),
+        (9, "interrupt"), (10, "ioerr"), (11, "corrupt"), (13, "full"), (14, "cantopen"),
+        (19, "constraint"), (275, "constraint"), (787, "constraint"), (1299, "constraint"),
+        (1555, "constraint"), (2067, "constraint"), (3091, "constraint"), (20, "mismatch"),
+        (21, "misuse"), (26, "notadb"), (28, "warning"), (29, "error"), (255, "error"),
+    ]
+    for (code, kind) in cases {
+        assert `{code}: {kind_of(code)}` == `{code}: {kind}`
+    }
+}
+
+test "the mark under an error is as long as the word there" {
+    const cases = [
+        ("select x from nowhere", 14, 7),
+        ("select x from nowhere", 0, 6),
+        ("select 'long text'", 7, 11),
+        ("select x", 6, 1),
+        ("select x", 3, 1),
+        ("select x", -1, 1),
+        ("", 0, 1),
+    ]
+    for (sql, at, want) in cases {
+        assert `{sql} @ {at}: {run.word_at(sql, at)}` == `{sql} @ {at}: {want}`
+    }
+}
+
+test "explain shows every mistake under the SQL" {
+    assert explain("select 1") == ""
+    const shown = explain("select (1; select 2")
+    assert shown == `error: this ( is never closed\n  select (1; select 2\n         ^\n  hint: add its )\nerror: a second statement: SQLite would run only the first\n  select (1; select 2\n             ^^^^^^\n  hint: run it as its own query, or use db.script for several`
+}
+
+test "an error that comes before running is shown under the SQL" {
+    const q = Query.of("select 'open")
+    const e = SqliteError.Invalid(problems: syntax.check_sql("select 'open"))
+    assert explain_error(e, q).starts_with(`error: this text is never closed\n  select 'open\n         ^`)
+    assert explain_error(SqliteError.Closed, q) == "error: the database is closed"
+    assert explain_error(SqliteError.RolledBack(reason: "r"), q) == "error: rolled back: r"
+    const failed = SqliteError.Failed(code: 2067, kind: "constraint", message: "UNIQUE constraint failed: t.a", at: none, hint: "")
+    assert explain_error(failed, q) == "error: UNIQUE constraint failed: t.a (constraint, 2067)"
+    const marked = SqliteError.Failed(code: 1, kind: "error", message: "no such table: ownrs", at: 15, hint: `did you mean "owners"?`)
+    assert explain_error(marked, Query.of("select id from ownrs")) == `error: no such table: ownrs (error, 1)\n  select id from ownrs\n                 ^^^^^\n  hint: did you mean "owners"?`
+}

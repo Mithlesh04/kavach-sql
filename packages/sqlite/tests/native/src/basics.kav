@@ -1,0 +1,67 @@
+// Values in and out: each kind SQLite stores, rows into records, and
+// `check`, which compares a query's columns with a record unrun.
+
+use std.json
+use sqlite
+use sqlite.{sql, script, Db, SqliteError}
+use check.{expect}
+
+type Note {
+    id: Int
+    body: String
+    score: Float
+    done: Bool
+    tag: String?
+}
+
+type Blob {
+    data: Bytes
+}
+
+type Wrong {
+    id: String
+    title: String
+}
+
+pub fn run(db: Db) ! SqliteError uses Fs, Console {
+    try db.script(script"create table notes (id integer primary key, body text not null, score real not null default 0, done boolean not null default false, tag text, data blob)")
+    const first = try db.insert(sql"insert into notes (body, score, done) values (?1, ?2, ?3)", [json.of("hello"), json.of(1.5), json.of(true)])
+    expect(first == 1, "insert gives the new row id")
+    const second = try db.insert(sql"insert into notes (body, tag) values (?1, ?2)", [json.of("héllo, 世界 🙂"), json.of("t")])
+    expect(second == 2, "a second row id")
+    const notes = try db.query<Note>(sql"select id, body, score, done, tag from notes order by id")
+    expect(notes.len() == 2, "two rows")
+    expect(notes[0].body == "hello" and notes[0].score.near(1.5) and notes[0].done and notes[0].tag == none, "first row: text, real, boolean, NULL")
+    expect(notes[1].body == "héllo, 世界 🙂" and notes[1].score.near(0.0) and not notes[1].done and notes[1].tag == "t", "second row: Unicode, defaults")
+
+    // A zero byte inside text stays: text goes to C with its length.
+    const zero = `a\u{0}b`
+    const _ = try db.exec(sql"update notes set body = ?1 where id = 1", [json.of(zero)])
+    const back = try db.rows(sql"select body, length(cast(body as blob)) as n from notes where id = 1")
+    expect(back[0] == json.of({"body": json.of(zero), "n": json.of(3)}), "text with a zero byte inside comes back whole")
+
+    // Numbers at their edges, and blobs as base64.
+    const edges = try db.rows(sql"select ?1 as big, ?2 as small, ?3 as f, x'00ff10' as b, null as n", [json.of(9_223_372_036_854_775_807), json.of(-9_223_372_036_854_775_807 - 1), json.of(-0.25)])
+    expect(edges[0] == json.of({"big": json.of(9_223_372_036_854_775_807), "small": json.of(-9_223_372_036_854_775_807 - 1), "f": json.of(-0.25), "b": json.of("AP8Q"), "n": json.of(none)}), "64-bit edges, floats, blobs and NULL")
+
+    // A blob parameter keeps its bytes, a zero byte included; base64
+    // text stays text.
+    const _ = try db.exec(sql"update notes set data = ?1 where id = 2", [sqlite.blob(Bytes([0, 255, 16]))])
+    const blobs = try db.rows(sql"select data, typeof(data) as t, length(data) as n, typeof(?1) as plain from notes where id = 2", [json.of("AP8Q")])
+    expect(blobs[0] == json.of({"data": json.of("AP8Q"), "t": json.of("blob"), "n": json.of(3), "plain": json.of("text")}), "a blob parameter in and out; base64 text stays text")
+    const files = try db.query<Blob>(sql"select data from notes where id = 2")
+    expect(files[0].data == Bytes([0, 255, 16]), "a blob column fills a Bytes field")
+    expect((try db.check<Blob>(sql"select data from notes")).is_empty(), "check: a blob column fits a Bytes field")
+    expect((try db.check<Blob>(sql"select body as data from notes")).any(p => p.message.contains("takes bytes")), "check: a text column doesn't")
+
+    // A record field with no column, and a column of the wrong kind,
+    // found by preparing only.
+    const problems = try db.check<Wrong>(sql"select id, body from notes")
+    expect(problems.any(p => p.message.contains("field `title`")), "check: a field without a column")
+    expect(problems.any(p => p.message.contains(`column "id" is INTEGER`)), "check: a column of the wrong kind")
+    expect((try db.check<Note>(sql"select id, body, score, done, tag from notes")).filter(p => not p.warning).is_empty(), "check: a record that fits")
+
+    const changed = try db.exec(sql"update notes set score = score + 1")
+    expect(changed == 2, "exec gives the rows changed")
+    print("basics: values in and out, rows into records, check")
+}

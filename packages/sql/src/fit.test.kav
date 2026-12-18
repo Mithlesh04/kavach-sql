@@ -1,0 +1,302 @@
+// Results against records: what fits, and each way it doesn't.
+
+use std.time
+use std.uuid
+
+type Order {
+    id: Int
+    item: String
+    note: String?
+}
+
+fn columns() -> [Column] {
+    [
+        Column(name: "id", kind: "integer", type_name: "integer", nullable: false),
+        Column(name: "item", kind: "string", type_name: "text", nullable: false),
+        Column(name: "note", kind: "string", type_name: "text", nullable: true),
+    ]
+}
+
+test "a result that fits its record has no problems" {
+    assert compare("select id, item, note from orders", columns(), json.schema<Order>()).is_empty()
+}
+
+test "a field without a column is an error, with the closest name" {
+    const cols = [columns()[0], Column(name: "itme", kind: "string", type_name: "text"), columns()[2]]
+    const problems = compare("select id, itme, note from orders", cols, json.schema<Order>())
+    assert problems.any(p => not p.warning and p.message.contains("`item`") and p.hint.contains(`"itme"`))
+}
+
+test "a column of the wrong kind is an error, marked under its name" {
+    const cols = [Column(name: "id", kind: "string", type_name: "text"), columns()[1], columns()[2]]
+    const problems = compare("select id, item, note from orders", cols, json.schema<Order>())
+    assert problems.len() == 1 and problems[0].at == 7 and not problems[0].warning
+}
+
+test "a column nothing reads, and a NULL a field can't hold, are warnings" {
+    const cols = [columns()[0], Column(name: "item", kind: "string", type_name: "text", nullable: true), columns()[2], Column(name: "extra", kind: "integer", type_name: "integer")]
+    const problems = compare("select id, item, note, extra from orders", cols, json.schema<Order>())
+    assert problems.len() == 2 and problems.all(p => p.warning)
+}
+
+type File {
+    data: Bytes
+    name: String
+    thumb: Bytes?
+}
+
+test "a Bytes field takes only binary columns; a String field takes them as base64" {
+    const cols = [Column(name: "data", kind: "bytes", type_name: "bytea"), Column(name: "name", kind: "bytes", type_name: "bytea"), Column(name: "thumb", kind: "bytes", type_name: "bytea", nullable: true)]
+    assert compare("select data, name, thumb from files", cols, json.schema<File>()).is_empty()
+    const wrong = [Column(name: "data", kind: "string", type_name: "text"), cols[1], cols[2]]
+    const problems = compare("select data, name, thumb from files", wrong, json.schema<File>())
+    assert problems.len() == 1 and problems[0].message.contains("takes bytes")
+}
+
+// Every column kind against every field type, with NULL possible, not,
+// or unknown.
+
+type Inner {
+    a: Int
+}
+
+type Every {
+    int: Int
+    float: Float
+    text: String
+    flag: Bool
+    data: Bytes
+    small: UInt8
+    money: Decimal
+    list: [Int]
+    inner: Inner
+    tags: {String: Int}
+    maybe_int: Int?
+    maybe_float: Float?
+    maybe_text: String?
+    maybe_flag: Bool?
+    maybe_data: Bytes?
+    maybe_list: [Int]?
+    maybe_inner: Inner?
+}
+
+/// A field of `Every`, and the column kinds it takes besides `any`.
+type Wants {
+    name: String
+    kinds: [String]
+    optional: Bool
+}
+
+fn every_field() -> [Wants] {
+    [
+        Wants(name: "int", kinds: ["integer"], optional: false),
+        Wants(name: "float", kinds: ["integer", "number"], optional: false),
+        Wants(name: "text", kinds: ["string", "bytes"], optional: false),
+        Wants(name: "flag", kinds: ["boolean"], optional: false),
+        Wants(name: "data", kinds: ["bytes"], optional: false),
+        Wants(name: "small", kinds: ["integer"], optional: false),
+        Wants(name: "money", kinds: ["integer", "number"], optional: false),
+        Wants(name: "list", kinds: ["array"], optional: false),
+        Wants(name: "inner", kinds: [], optional: false),
+        Wants(name: "tags", kinds: [], optional: false),
+        Wants(name: "maybe_int", kinds: ["integer"], optional: true),
+        Wants(name: "maybe_float", kinds: ["integer", "number"], optional: true),
+        Wants(name: "maybe_text", kinds: ["string", "bytes"], optional: true),
+        Wants(name: "maybe_flag", kinds: ["boolean"], optional: true),
+        Wants(name: "maybe_data", kinds: ["bytes"], optional: true),
+        Wants(name: "maybe_list", kinds: ["array"], optional: true),
+        Wants(name: "maybe_inner", kinds: [], optional: true),
+    ]
+}
+
+test "each column kind against each field type, NULL possible or not" {
+    const schema = json.schema<Every>()
+    const kinds = ["boolean", "integer", "number", "string", "bytes", "array", "any"]
+    const nulls: [Bool?] = [true, false, none]
+    for f in every_field() {
+        for kind in kinds {
+            for n in nulls {
+                const sql = `select {f.name} from t`
+                const mine = compare(sql, [Column(name: f.name, kind: kind, type_name: "T", nullable: n)], schema).filter(p => p.message.starts_with(`column "{f.name}"`))
+                const wrong = mine.filter(p => not p.warning)
+                const null_warned = mine.filter(p => p.warning and p.message.contains("can be NULL"))
+                const fits = kind == "any" or f.kinds.contains(kind)
+                const warns = (n ?? false) and not f.optional
+                const case = `{f.name} × {kind} × nullable {n}`
+                assert `{case}: {wrong.len()} wrong, {null_warned.len()} NULL warnings` == `{case}: {if fits { 0 } else { 1 }} wrong, {if warns { 1 } else { 0 }} NULL warnings`
+                for p in mine {
+                    assert `{case}: at {p.at}, length {p.length}` == `{case}: at 7, length {f.name.len()}`
+                }
+            }
+        }
+    }
+}
+
+test "a wrong kind names the column's type and what the field takes" {
+    const problems = compare("select flag from t", [Column(name: "flag", kind: "integer", type_name: "INT8")], json.schema<Every>()).filter(p => p.message.starts_with(`column "flag"`))
+    assert problems.len() == 1
+    assert problems[0].message == `column "flag" is INT8, but field \`flag\` takes boolean`
+}
+
+test "no columns at all: each required field is an error, each optional one a warning" {
+    const problems = compare("select 1", [], json.schema<Every>())
+    const errors = problems.filter(p => not p.warning).map(p => p.message)
+    const warnings = problems.filter(p => p.warning).map(p => p.message)
+    for f in every_field() {
+        const found = if f.optional { warnings } else { errors }
+        assert `{f.name}: {found.any(m => m.contains(`field \`{f.name}\``))}` == `{f.name}: true`
+    }
+    assert errors.len() == 10 and warnings.len() == 7
+    assert problems.all(p => p.at == 0 and p.length == 6)
+}
+
+type Counted {
+    id: Int
+    hits: Int = 0
+}
+
+test "a field with a default is not required: a missing column is a warning" {
+    const problems = compare("select id from t", [Column(name: "id", kind: "integer", type_name: "integer")], json.schema<Counted>())
+    assert problems.len() == 1 and problems[0].warning and problems[0].message.contains("`hits`")
+}
+
+test "what a field without a column holds: its default, or none" {
+    const said = compare("select 1", [], json.schema<Counted>()).filter(p => p.warning).map(p => p.message)
+    assert said == ["no column fills field `hits`: it is always its default"]
+    const maybe = compare("select 1", [], json.schema<Every>()).filter(p => p.warning)
+    assert maybe.all(p => p.message.ends_with("it is always none, or its default"))
+}
+
+type Painted {
+    paint: Paint?
+}
+
+type Raw {
+    data: Json
+}
+
+test "a Json field takes every kind of column, and NULL" {
+    for kind in ["boolean", "integer", "number", "string", "bytes", "array", "any"] {
+        const problems = compare("select data from t", [Column(name: "data", kind: kind, type_name: kind, nullable: true)], json.schema<Raw>())
+        assert (kind, problems) == (kind, [])
+    }
+}
+
+test "an optional union takes what the union takes, and NULL" {
+    for (kind, fits) in [("string", true), ("integer", false), ("boolean", false), ("array", false), ("any", true)] {
+        const problems = compare("select paint from t", [Column(name: "paint", kind: kind, type_name: kind, nullable: true)], json.schema<Painted>())
+        assert (kind, problems.is_empty()) == (kind, fits)
+    }
+}
+
+test "names are matched exactly: another case is a missing field and an unread column" {
+    const problems = compare("select ID from t", [Column(name: "ID", kind: "integer", type_name: "integer")], json.schema<Counted>())
+    const missing = problems.filter(p => p.message.contains("field `id`"))
+    assert missing.len() == 1 and not missing[0].warning and missing[0].hint.contains(`did you mean "ID"?`)
+    const unread = problems.filter(p => p.message.contains(`column "ID" is read by nothing`))
+    assert unread.len() == 1 and unread[0].warning and unread[0].at == 7
+}
+
+test "extra columns are warnings, each marked under its own name" {
+    const cols = [Column(name: "id", kind: "integer", type_name: "integer"), Column(name: "a", kind: "string", type_name: "text"), Column(name: "b", kind: "any", type_name: "an expression")]
+    const problems = compare("select id, a, 1 + 1 as b from t", cols, json.schema<Counted>()).filter(p => p.message.contains("read by nothing"))
+    assert problems.map(p => p.at) == [11, 23]
+    assert problems.all(p => p.warning)
+}
+
+test "a column whose name isn't in the SQL is marked at the start" {
+    const problems = compare("select * from t", [Column(name: "id", kind: "string", type_name: "text")], json.schema<Counted>()).filter(p => not p.warning)
+    assert problems.len() == 1 and problems[0].at == 0
+}
+
+type Paint = Red | Green
+
+type Wall {
+    paint: Paint
+}
+
+test "a field of a union without values takes text columns, not numbers" {
+    assert compare("select paint from w", [Column(name: "paint", kind: "string", type_name: "text")], json.schema<Wall>()).is_empty()
+    assert compare("select paint from w", [Column(name: "paint", kind: "integer", type_name: "int")], json.schema<Wall>()).len() == 1
+}
+
+test "where a name is, as a whole word in any case" {
+    const cases = [
+        ("select ID from t", "id", 7),
+        ("select t.id from t", "id", 9),
+        ("select _id, id from t", "id", 12),
+        ("select id_x, id from t", "id", 13),
+        ("select xid, id from t", "id", 12),
+        (`select\n  id`, "id", 9),
+        ("", "id", 0),
+        ("id", "id", 0),
+    ]
+    for (sql, name, want) in cases {
+        assert `{sql} / {name}: {place(sql, name)}` == `{sql} / {name}: {want}`
+    }
+}
+
+test "the closest name ignores case and prefers the nearest" {
+    assert closest("ORDRS", ["orders"]) == "orders"
+    assert closest("ab", ["abc", "ab"]) == "ab"
+    assert closest("x", []) == none
+    assert closest("customer", ["custmoer"]) == "custmoer"
+    assert closest("customer", ["product", "price"]) == none
+    assert distance("abc", "") == 3
+    assert distance("kitten", "sitting") == 3
+}
+
+type Forms {
+    id: uuid.Uuid
+    day: time.Date
+    moment: time.DateTime
+    every: time.Period
+    name: String
+}
+
+test "a field that asks a form of text takes only a column whose text has it" {
+    // The format each column gives (id, day, moment, every, name), and how many errors.
+    const cases: [([String], Int)] = [
+        (["uuid", "date", "date-time", "duration", ""], 0),
+        (["uuid", "date", "date-time", "duration", "uuid"], 0),
+        (["", "date", "date-time", "duration", ""], 1),
+        (["uuid", "date-time", "date-time", "duration", ""], 1),
+        (["uuid", "date", "date", "duration", ""], 1),
+        (["uuid", "date", "date-time", "", ""], 1),
+        (["date", "uuid", "duration", "date-time", ""], 4),
+        (["", "", "", "", ""], 4),
+    ]
+    const names = ["id", "day", "moment", "every", "name"]
+    for (formats, want) in cases {
+        let cols: [Column] = []
+        for (i, n) in names.enumerate() {
+            cols.push(Column(name: n, kind: "string", type_name: "text", format: formats[i]))
+        }
+        const errors = compare("select id, day, moment, every, name from t", cols, json.schema<Forms>()).filter(p => not p.warning)
+        assert (formats, errors.len()) == (formats, want)
+    }
+}
+
+test "a form that doesn't fit says what the field takes" {
+    const cols = [Column(name: "id", kind: "string", type_name: "text", format: ""), Column(name: "day", kind: "string", type_name: "date", format: "date"), Column(name: "moment", kind: "string", type_name: "timestamptz", format: "date-time"), Column(name: "every", kind: "string", type_name: "interval", format: "duration"), Column(name: "name", kind: "string", type_name: "text")]
+    const errors = compare("select id, day, moment, every, name from t", cols, json.schema<Forms>())
+    assert errors.len() == 1
+    assert errors[0].message == `column "id" is text, but field \`id\` takes a UUID`
+    assert errors[0].at == 7
+}
+
+type MaybeId {
+    id: uuid.Uuid?
+}
+
+test "an optional field that asks a form takes NULL and that form only" {
+    const fits = compare("select id from t", [Column(name: "id", kind: "string", type_name: "uuid", format: "uuid", nullable: true)], json.schema<MaybeId>())
+    const wrong = compare("select id from t", [Column(name: "id", kind: "string", type_name: "text", nullable: true, format: "")], json.schema<MaybeId>())
+    assert fits.is_empty()
+    assert wrong.len() == 1
+}
+
+test "a driver that can't tell a column's form: any text fits a field that asks one" {
+    const cols = ["id", "day", "moment", "every", "name"].map(n => Column(name: n, kind: "string", type_name: "TEXT"))
+    assert compare("select id, day, moment, every, name from t", cols, json.schema<Forms>()).filter(p => not p.warning).is_empty()
+}

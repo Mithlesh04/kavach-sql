@@ -1,0 +1,44 @@
+// The statement cache: a small one that keeps forgetting still gives the
+// right answers, a table changed under a kept statement is seen, and a
+// kept statement that failed half-way holds no lock on the file.
+
+use std.json
+use std.fs
+use sqlite
+use sqlite.{sql, script, Db, SqliteError, Options}
+use check.{expect}
+
+type Count {
+    n: Int
+}
+
+pub fn run() ! SqliteError uses Fs, Console {
+    const db = try sqlite.open(":memory:", Options(statements: 2))
+    try db.script(script"create table c (x integer)")
+    for round in 0..5 {
+        const _ = try db.exec(sql"insert into c (x) values (?1)", [json.of(round)])
+        const _ = try db.exec(sql"update c set x = x + 1 where x = ?1", [json.of(-1)])
+        const counted = try db.query<Count>(sql"select count(*) as n from c")
+        expect(counted[0].n == round + 1, `a cache of 2 with 3 statements in turn: round {round}`)
+    }
+
+    // A kept statement sees a column added after it was prepared.
+    const before = try db.rows(sql"select * from c limit 1")
+    try db.script(script"alter table c add column y text default 'new'")
+    const after = try db.rows(sql"select * from c limit 1")
+    expect(before[0] == json.of({"x": json.of(0)}) and after[0] == json.of({"x": json.of(0), "y": json.of("new")}), `a kept statement sees the changed table: {after}`)
+
+    // A kept statement that failed on its second row holds no read lock:
+    // another connection can still write and checkpoint.
+    const path = "kavach-sqlite-locks.db"
+    fs.remove(path) catch _ => {}
+    const a = try sqlite.open(path)
+    try a.script(script"pragma journal_mode = delete; create table t (v blob); insert into t values ('ok'); insert into t values (x'ff')")
+    const failed = a.rows(sql"select cast(v as text) as v from t") catch _ => []
+    expect(failed.is_empty(), "the second row isn't UTF-8")
+    const b = try sqlite.open(path, Options(busy_timeout: 0.seconds))
+    const _ = try b.exec(sql"insert into t values ('more')")
+    a.close()
+    b.close()
+    print("cache: forgets in order, sees schema changes, keeps no lock after a failure")
+}

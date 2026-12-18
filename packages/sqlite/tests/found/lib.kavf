@@ -1,0 +1,5 @@
+// Found by `kavach test` (spec 11.4). Generated: commit it, never edit it.
+open("a", Options(readonly: false, create: false, busy_timeout: Duration(ms: 0)))
+version()
+open("a", Options(readonly: false, create: false, busy_timeout: Duration(ms: 0), statements: 0))
+open("a", Options(readonly: false, create: false, busy_timeout: Duration(ms: 0), statements: 0, timeout: Duration(ms: 0)))

@@ -1,0 +1,151 @@
+// Values between Kavach and SQLite: parameters bound from `Json`, and rows
+// read into `Json` objects that `json.decode_value` turns into records.
+// SQLite keeps a type per value, not per column, so a row's values are
+// read as they are stored; a column declared BOOLEAN gives `true`/`false`.
+
+use std.base64
+use std.json
+use clib
+use clib.{Stmt}
+use sql.fit.{Column}
+
+/// Why a parameter can't be bound, or none when it can: SQLite stores
+/// null, whole numbers, floats, text and blobs (`blob(data)`). A list or
+/// other object would need a choice of how to store it, so it is refused:
+/// pass `json.stringify(v)` for SQLite's JSON functions.
+pub(out) fn unbindable(v: Json) -> String?
+    example unbindable(json.of(1)) == none
+    example unbindable(json.of("a")) == none
+    example unbindable(json.of(none)) == none
+    example unbindable(json.of(1.5)) == none
+    example unbindable(blob(Bytes([1, 2]))) == none
+    example unbindable(json.of([1])) != none
+    example unbindable(json.of({`$blob`: json.of("not base64!")})) != none
+    example unbindable(json.parse("12345678901234567890") catch _ => json.of(none)) != none
+{
+    if v.is_null() or v.text() != none or v.bool() != none or v.int() != none or blob_of(v) != none {
+        return none
+    }
+    if v.list() != none or v.object() != none {
+        return "a list or object can't be stored as one value: pass json.stringify(value) for SQLite's JSON functions, or sqlite.blob(bytes) for a blob"
+    }
+    if v.bigint() != none {
+        return "a whole number too big for 64 bits: SQLite would round it"
+    }
+    if v.float() == none {
+        return "a number too big for a float"
+    }
+    none
+}
+
+/// Binds `v` to parameter `i` (from 1); gives SQLite's result code. A
+/// boolean is stored as 1 or 0, as SQLite does.
+pub(out) fn bind(s: Stmt, i: Int, v: Json) -> Int {
+    if v.is_null() {
+        return clib.bind_null(s, i)
+    }
+    if let t = v.text() {
+        return clib.bind_text(s, i, t)
+    }
+    if let b = v.bool() {
+        return clib.bind_int(s, i, if b { 1 } else { 0 })
+    }
+    if let n = v.int() {
+        return clib.bind_int(s, i, n)
+    }
+    if let data = blob_of(v) {
+        return clib.bind_blob(s, i, data)
+    }
+    clib.bind_float(s, i, v.float() ?? 0.0)
+}
+
+/// A parameter that binds as a blob: SQLite's parameters have no types,
+/// so plain text, base64 or not, always binds as text.
+pub(out) fn blob(data: Bytes) -> Json
+    example blob(Bytes([0x68, 0x69])) == json.of({`$blob`: json.of("aGk=")})
+{
+    json.of({`$blob`: json.of(base64.encode(data))})
+}
+
+/// The bytes a `blob(data)` parameter holds, or none for any other value.
+pub(out) fn blob_of(v: Json) -> Bytes?
+    example blob_of(blob(Bytes([0, 255]))) == Bytes([0, 255])
+    example blob_of(json.of("aGk=")) == none
+    example blob_of(json.of({`$blob`: json.of("aGk="), "x": json.of(1)})) == none
+{
+    const fields = v.object() ?? return none
+    if fields.len() != 1 {
+        return none
+    }
+    const text = (fields.get(`$blob`) ?? return none).text() ?? return none
+    base64.decode(text) catch _ => return none
+}
+
+/// Whether a declared type means true/false, as SQLite has no boolean.
+pub(out) fn is_boolean(declared: String) -> Bool
+    example is_boolean("BOOLEAN")
+    example is_boolean("bool")
+    example not is_boolean("INTEGER")
+{
+    declared.lower().starts_with("bool")
+}
+
+/// Column `i` of the current row as JSON: none for text that isn't UTF-8.
+pub(out) fn value(s: Stmt, i: Int, declared: String?) -> Json? {
+    const kind = clib.column_type(s, i)
+    if kind == clib.integer() {
+        const n = clib.column_int(s, i)
+        return if is_boolean(declared ?? "") { json.of(n != 0) } else { json.of(n) }
+    }
+    if kind == clib.float() {
+        return json.of(clib.column_float(s, i))
+    }
+    if kind == clib.text() {
+        const t = clib.column_bytes(s, i, false).text() ?? return none
+        return json.of(t)
+    }
+    if kind == clib.blob() {
+        return json.of(base64.encode(clib.column_bytes(s, i, true)))
+    }
+    json.of(none)
+}
+
+/// The columns of a prepared statement: names, and declared types (none
+/// for an expression).
+pub(out) fn columns(s: Stmt) -> [(String, String?)] {
+    let out: [(String, String?)] = []
+    for i in 0..clib.column_count(s) {
+        out.push((clib.column_name(s, i), clib.column_decltype(s, i)))
+    }
+    out
+}
+
+/// A column as `sql.fit` compares it with a record: the JSON its values
+/// become, from its declared type's affinity (SQLite section 3.1); `any`
+/// for an expression or a type that gives no affinity a record can rely on.
+pub(out) fn describe(name: String, declared: String?) -> Column
+    example describe("id", "INTEGER").kind == "integer"
+    example describe("price", "REAL").kind == "number"
+    example describe("body", "varchar(20)").kind == "string"
+    example describe("done", "BOOLEAN").kind == "boolean"
+    example describe("data", "BLOB").kind == "bytes"
+    example describe("n", none).kind == "any"
+    example describe("d", "NUMERIC").kind == "any"
+{
+    const d = declared ?? return Column(name: name, kind: "any", type_name: "an expression")
+    const t = d.upper()
+    const kind = if is_boolean(d) {
+        "boolean"
+    } else if t.contains("INT") {
+        "integer"
+    } else if t.contains("CHAR") or t.contains("CLOB") or t.contains("TEXT") {
+        "string"
+    } else if t.contains("BLOB") {
+        "bytes"
+    } else if t.contains("REAL") or t.contains("FLOA") or t.contains("DOUB") {
+        "number"
+    } else {
+        "any"
+    }
+    Column(name: name, kind: kind, type_name: d)
+}

@@ -1,0 +1,119 @@
+// What a plan applies, and what it refuses.
+
+fn two() -> [Migration] {
+    [Migration(version: 1, name: "a", sql: "create table a (x int)"), Migration(version: 2, name: "b", sql: "create table b (y int)")]
+}
+
+/// What `plan` refuses for these lists: nothing when it accepts them.
+fn refusals(list: [Migration], done: [Applied]) -> [LiteralProblem] {
+    const _ = plan(list, done) catch p => return p
+    []
+}
+
+fn applied(m: Migration) -> Applied {
+    Applied(version: m.version, name: m.name, checksum: checksum(m))
+}
+
+test "only the migrations not applied yet, in order" {
+    const todo = plan(two(), [applied(two()[0])]) catch _ => panic("refused")
+    assert todo.len() == 1 and todo[0].version == 2
+}
+
+test "a migration changed after it was applied is refused" {
+    const changed = [Migration(version: 1, name: "a", sql: "create table a (x bigint)"), two()[1]]
+    const problems = refusals(changed, [applied(two()[0])])
+    assert problems.len() == 1 and problems[0].message.contains("changed after it was applied")
+}
+
+test "a database newer than the program is refused" {
+    const problems = refusals([two()[0]], [applied(two()[0]), applied(two()[1])])
+    assert problems.len() == 1 and problems[0].message.contains("doesn't know")
+}
+
+test "the checksum is the SQL's SHA-256" {
+    assert checksum(Migration(version: 1, name: "a", sql: "")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+// Every order of what is given and what is applied.
+
+fn m(version: Int) -> Migration {
+    Migration(version: version, name: `m{version}`, sql: `create table t{version} (x int)`)
+}
+
+fn changed(version: Int) -> Applied {
+    Applied(version: version, name: `m{version}`, checksum: checksum(Migration(version: version, name: "", sql: "something else")))
+}
+
+/// A case: the versions given and what the database has, then the
+/// versions planned, or the messages of the refusal.
+type Case {
+    name: String
+    given: [Int]
+    done: [Applied]
+    todo: [Int] = []
+    refused: [String] = []
+}
+
+fn cases() -> [Case] {
+    [
+        Case(name: "nothing given, nothing applied", given: [], done: []),
+        Case(name: "none applied", given: [1, 2, 3], done: [], todo: [1, 2, 3]),
+        Case(name: "some applied", given: [1, 2, 3], done: [applied(m(1))], todo: [2, 3]),
+        Case(name: "all applied", given: [1, 2, 3], done: [applied(m(1)), applied(m(2)), applied(m(3))]),
+        Case(name: "applied, listed in another order", given: [1, 2, 3], done: [applied(m(3)), applied(m(1)), applied(m(2))]),
+        Case(name: "gaps between versions", given: [1, 3, 7], done: [], todo: [1, 3, 7]),
+        Case(name: "gaps, partly applied", given: [1, 3, 7], done: [applied(m(1)), applied(m(3))], todo: [7]),
+        Case(name: "one added below the newest applied", given: [1, 2, 3], done: [applied(m(1)), applied(m(3))], refused: ["migration 2 (m2) isn't applied, but 3 is: it was added below the newest applied version"]),
+        Case(name: "the first one added late", given: [1, 2], done: [applied(m(2))], refused: ["migration 1 (m1) isn't applied, but 2 is: it was added below the newest applied version"]),
+        Case(name: "two added below, one above", given: [1, 2, 3, 4, 5], done: [applied(m(1)), applied(m(4))], refused: ["migration 2 (m2) isn't applied, but 4 is: it was added below the newest applied version", "migration 3 (m3) isn't applied, but 4 is: it was added below the newest applied version"]),
+        Case(name: "added above the newest applied", given: [1, 2, 3], done: [applied(m(1)), applied(m(2))], todo: [3]),
+        Case(name: "a changed checksum", given: [1, 2], done: [applied(m(1)), changed(2)], refused: ["migration 2 (m2) changed after it was applied"]),
+        Case(name: "a duplicate version", given: [1, 1], done: [], refused: ["migration 1 comes after 1"]),
+        Case(name: "versions out of order", given: [1, 3, 2], done: [], refused: ["migration 2 comes after 3"]),
+        Case(name: "versions out of order, all applied", given: [2, 1], done: [applied(m(1)), applied(m(2))], refused: ["migration 1 comes after 2"]),
+        Case(name: "version 0", given: [0, 1], done: [], refused: ["migration 0: versions start at 1"]),
+        Case(name: "a negative version", given: [-1], done: [], refused: ["migration -1: versions start at 1"]),
+        Case(name: "the database has one more", given: [1], done: [applied(m(1)), applied(m(2))], refused: ["the database has migration 2 (m2), which this program doesn't know"]),
+        Case(name: "the program has none, the database some", given: [], done: [applied(m(1))], refused: ["the database has migration 1 (m1), which this program doesn't know"]),
+        Case(name: "every problem at once", given: [2, 1], done: [changed(1), applied(m(5))], refused: ["migration 1 comes after 2", "the database has migration 5 (m5), which this program doesn't know", "migration 2 (m2) isn't applied, but 5 is: it was added below the newest applied version", "migration 1 (m1) changed after it was applied"]),
+    ]
+}
+
+test "plans for every order of given and applied" {
+    for c in cases() {
+        const given = c.given.map(v => m(v))
+        const planned = plan(given, c.done) catch problems => {
+            assert `{c.name}: refused {problems.map(p => p.message)}` == `{c.name}: refused {c.refused}`
+            assert problems.all(p => p.at == 0 and p.length == 1 and not p.warning)
+            continue
+        }
+        assert `{c.name}: plans {planned.map(p => p.version)}` == `{c.name}: plans {c.todo}`
+    }
+}
+
+test "a refusal says how to fix it" {
+    assert refusals([m(2), m(1)], [])[0].hint == "list migrations in increasing order of version"
+    assert refusals([m(1)], [applied(m(1)), applied(m(2))])[0].hint.contains("kavach_migrations")
+    assert refusals([m(1)], [changed(1)])[0].hint == "never change an applied migration: add a new one"
+    assert refusals([m(1), m(2), m(3)], [applied(m(1)), applied(m(3))])[0].hint == "give it a version above 3"
+}
+
+test "only the SQL counts: a renamed migration, or one moved out of its transaction, is the same" {
+    const renamed = Applied(version: 1, name: "old name", checksum: checksum(m(1)))
+    assert (plan([m(1)], [renamed]) catch _ => [m(0)]).is_empty()
+    const outside = Migration(version: 1, name: "m1", sql: m(1).sql, transaction: false)
+    assert checksum(outside) == checksum(m(1))
+    assert checksum(Migration(version: 9, name: "z", sql: m(1).sql)) == checksum(m(1))
+}
+
+test "the checksum changes with any change to the SQL" {
+    assert checksum(Migration(version: 1, name: "a", sql: "abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    const sqls = ["create table a (x int)", "create table a (x int) ", "CREATE TABLE a (x int)", "create table a (x int);", `create table a\n(x int)`]
+    const sums = sqls.map(s => checksum(Migration(version: 1, name: "a", sql: s)))
+    for (i, a) in sums.enumerate() {
+        assert a.len() == 64
+        for (j, b) in sums.enumerate() {
+            assert `{i} {j}: {a == b}` == `{i} {j}: {i == j}`
+        }
+    }
+}

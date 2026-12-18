@@ -1,0 +1,45 @@
+// Transactions: committed on success, rolled back on failure, and a
+// nested one undoing only its own work.
+
+use std.json
+use sqlite
+use sqlite.{sql, script, Db, SqliteError}
+use check.{expect}
+
+type Count {
+    n: Int
+}
+
+pub fn run(db: Db) ! SqliteError uses Fs, Console {
+    try db.script(script"create table ledger (amount integer not null check (amount > 0))")
+    try db.transaction(d => {
+        const _ = try d.exec(sql"insert into ledger values (10)")
+        const _ = try d.exec(sql"insert into ledger values (20)")
+    })
+    expect(try count(db) == 2, "a transaction that succeeds commits")
+
+    let caught = ""
+    db.transaction(d => {
+        const _ = try d.exec(sql"insert into ledger values (30)")
+        const _ = try d.exec(sql"insert into ledger values (-1)")
+    }) catch e => {
+        caught = `{e}`
+    }
+    expect(caught.contains("constraint"), `the failure comes out: {caught}`)
+    expect(try count(db) == 2, "a transaction that fails rolls back all of its work")
+
+    try db.transaction(d => {
+        const _ = try d.exec(sql"insert into ledger values (40)")
+        d.transaction(inner => {
+            const _ = try inner.exec(sql"insert into ledger values (50)")
+            const _ = try inner.exec(sql"insert into ledger values (0)")
+        }) catch _ => {}
+        const _ = try d.exec(sql"insert into ledger values (60)")
+    })
+    expect(try count(db) == 4, "a nested failure undoes only its own work")
+    print("transactions: commit, roll back, savepoints")
+}
+
+fn count(db: Db) -> Int ! SqliteError uses Fs {
+    (try db.query<Count>(sql"select count(*) as n from ledger"))[0].n
+}

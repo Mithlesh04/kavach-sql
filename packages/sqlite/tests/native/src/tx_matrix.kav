@@ -1,0 +1,217 @@
+// Transactions in combination: a value out of one, a failure at each of
+// three depths caught at each depth above it, sibling savepoints, a
+// foreign key that fails only at commit; and each kind of constraint,
+// named by its code, with no value in the error.
+
+use std.json
+use sqlite
+use sqlite.{sql, script, Db, SqliteError}
+use check.{expect}
+
+type Count {
+    n: Int
+}
+
+fn count(db: Db) -> Int ! SqliteError uses Fs {
+    (try db.query<Count>(sql"select count(*) as n from led"))[0].n
+}
+
+/// Panics if a transaction was left open: BEGIN fails inside one.
+fn none_open(db: Db, after: String) uses Fs {
+    db.script(script"begin; commit") catch e => panic(`failed: a transaction is still open after {after}: {e}`)
+}
+
+pub fn run() ! SqliteError uses Fs, Console {
+    const db = try sqlite.open(":memory:")
+    try db.script(script"create table led (n integer not null check (n > 0))")
+    try transactions(db)
+    try depths(db)
+    try at_commit(db)
+    try rolled_back(db)
+    try constraints(db)
+    db.close()
+    print("tx matrix: values, failures at every depth, savepoints side by side, commit-time checks, rollbacks by SQLite itself, constraints")
+}
+
+fn transactions(db: Db) ! SqliteError uses Fs {
+    // A committed transaction gives its work's value, and sees its own rows.
+    const seen = try db.transaction(d => {
+        const _ = try d.exec(sql"insert into led values (1)")
+        try count(d)
+    })
+    expect(seen == 1 and try count(db) == 1, "a transaction gives its value and sees its own rows")
+    none_open(db, "a commit")
+
+    // Its own failure: nothing kept, the error comes out.
+    let why = ""
+    db.transaction(d => {
+        const _ = try d.exec(sql"insert into led values (2)")
+        const _ = try d.exec(sql"insert into led values (0)")
+    }) catch e => {
+        why = `{e}`
+    }
+    expect(why.contains("275") and try count(db) == 1, `a failed transaction keeps nothing: {why}`)
+    none_open(db, "a rollback")
+
+    // Savepoints side by side: each failure undoes only its own.
+    try db.script(script"delete from led")
+    try db.transaction(d => {
+        d.transaction(a => {
+            const _ = try a.exec(sql"insert into led values (1)")
+            const _ = try a.exec(sql"insert into led values (0)")
+        }) catch _ => {}
+        try d.transaction(b => {
+            const _ = try b.exec(sql"insert into led values (2)")
+        })
+        d.transaction(c => {
+            const _ = try c.exec(sql"insert into led values (-3)")
+        }) catch _ => {}
+        try d.transaction(e => {
+            const _ = try e.exec(sql"insert into led values (4)")
+        })
+    })
+    const kept = (try db.query<Count>(sql"select n from led order by n")).map(c => c.n)
+    expect(kept == [2, 4], `savepoints side by side keep only those that succeed: {kept}`)
+    none_open(db, "savepoints side by side")
+}
+
+/// Level `k` of three nested transactions: a row, the next level, a
+/// row, then a failed insert when `k` is `fail_at`. Level `catch_at`
+/// catches the next level's failure; 0 catches nothing.
+fn level(d: Db, k: Int, fail_at: Int, catch_at: Int) ! SqliteError uses Fs {
+    const _ = try d.exec(sql"insert into led values (?1)", [json.of(k)])
+    if k < 3 {
+        if k == catch_at {
+            d.transaction(inner => try level(inner, k + 1, fail_at, catch_at)) catch _ => {}
+        } else {
+            try d.transaction(inner => try level(inner, k + 1, fail_at, catch_at))
+        }
+        const _ = try d.exec(sql"insert into led values (?1)", [json.of(k)])
+    }
+    if k == fail_at {
+        const _ = try d.exec(sql"insert into led values (0)")
+    }
+}
+
+/// A failure at each depth, caught at each depth above it.
+fn depths(db: Db) ! SqliteError uses Fs {
+    // (the depth that fails, the depth that catches it, the rows kept):
+    // levels 1 and 2 add two rows each, level 3 one.
+    const cases = [(0, 0, 5), (1, 0, 0), (2, 0, 0), (3, 0, 0), (2, 1, 2), (3, 1, 2), (3, 2, 4)]
+    for (fail_at, catch_at, kept) in cases {
+        try db.script(script"delete from led")
+        let failed = false
+        db.transaction(d => try level(d, 1, fail_at, catch_at)) catch _ => {
+            failed = true
+        }
+        const n = try count(db)
+        const name = `fails at depth {fail_at}, caught at depth {catch_at}`
+        expect(n == kept, `{name}: {n} rows kept, wanted {kept}`)
+        expect(failed == (fail_at > 0 and catch_at == 0), `{name}: the outer transaction failed: {failed}`)
+        none_open(db, name)
+    }
+}
+
+/// A deferred foreign key is checked at commit: a commit that fails
+/// rolls back the whole transaction.
+fn at_commit(db: Db) ! SqliteError uses Fs {
+    try db.script(script"create table parent (id integer primary key); create table child (p integer references parent (id) deferrable initially deferred)")
+    let why = ""
+    db.transaction(d => {
+        const _ = try d.exec(sql"insert into child values (99)")
+    }) catch e => {
+        why = `{e}`
+    }
+    const children = try db.query<Count>(sql"select count(*) as n from child")
+    expect(why.contains("787") and children[0].n == 0, `a foreign key broken at commit rolls back: {why}`)
+    none_open(db, "a failed commit")
+
+    try db.transaction(d => {
+        const _ = try d.exec(sql"insert into child values (7)")
+        const _ = try d.exec(sql"insert into parent values (7)")
+    })
+    const after = try db.query<Count>(sql"select count(*) as n from child")
+    expect(after[0].n == 1, "a deferred foreign key mended before commit commits")
+}
+
+/// The error `f` fails with, or none when it succeeds.
+/// SQLite rolls the whole transaction back itself, and the work catches
+/// the error and goes on: nothing after it runs, in the transaction or a
+/// savepoint of it, nothing is kept, and the next transaction works.
+fn rolled_back(db: Db) ! SqliteError uses Fs {
+    try db.script(script"create table once (n integer unique on conflict rollback); create table guarded (n integer); create trigger guard before insert on guarded when new.n < 0 begin select raise(rollback, 'no'); end; insert into once values (1)")
+    const before = try count(db)
+    const causes = [sql"insert into once values (1)", sql"insert into guarded values (-1)"]
+    for (i, cause) in causes.enumerate() {
+        for nested in [false, true] {
+            const name = `cause {i}, {if nested { "in a savepoint" } else { "outermost" }}`
+            const later = Shared(0)
+            const failed = caught(() => try db.transaction(d => {
+                const _ = try d.exec(sql"insert into led values (50)")
+                if nested {
+                    d.transaction(inner => {
+                        const _ = try inner.exec(cause)
+                    }) catch _ => {}
+                } else {
+                    const _ = d.exec(cause) catch _ => 0
+                }
+                for q in [sql"insert into led values (51)", sql"select 1"] {
+                    const _ = d.exec(q) catch _ => {
+                        later.update(n => n + 1)
+                        continue
+                    }
+                }
+                d.transaction(inner => {
+                    const _ = try inner.exec(sql"insert into led values (52)")
+                }) catch _ => {
+                    const _ = later.update(n => n + 1)
+                }
+            }))
+            expect(failed != none, `{name}: the transaction fails`)
+            expect(later.get() == 3, `{name}: nothing more runs in it, {later.get()} of 3 refused`)
+            expect(try count(db) == before, `{name}: nothing is kept`)
+            none_open(db, name)
+        }
+    }
+    const _ = try db.transaction(d => try d.exec(sql"insert into led values (53)"))
+    expect(try count(db) == before + 1, "the next transaction works")
+}
+
+fn caught<T>(f: fn() -> T ! SqliteError uses Fs) -> SqliteError? uses Fs {
+    const _ = f() catch e => return e
+    none
+}
+
+/// Each kind of constraint, on insert, update and delete: its extended
+/// code, the kind `constraint`, and no value in the error.
+fn constraints(db: Db) ! SqliteError uses Fs {
+    try db.script(script"create table owners (id integer primary key, email text not null unique); create table pets (id integer primary key, owner integer not null references owners (id), age integer check (age >= 0)); create table pairs (a integer, b integer, unique (a, b)); create table strict_n (n integer) strict")
+    const hidden = "secret-owner@example.com"
+    const _ = try db.exec(sql"insert into owners (id, email) values (1, ?1)", [json.of(hidden)])
+    const _ = try db.exec(sql"insert into pets (owner, age) values (1, 3)")
+    const _ = try db.exec(sql"insert into pairs values (1, 1)")
+    const cases: [(String, SqliteError?, Int)] = [
+        ("UNIQUE on one column", caught(() => try db.exec(sql"insert into owners (email) values (?1)", [json.of(hidden)])), 2067),
+        ("UNIQUE on two columns", caught(() => try db.exec(sql"insert into pairs values (?1, ?2)", [json.of(1), json.of(1)])), 2067),
+        ("PRIMARY KEY", caught(() => try db.exec(sql"insert into owners (id, email) values (?1, ?2)", [json.of(1), json.of("secret-other@example.com")])), 1555),
+        ("NOT NULL on insert", caught(() => try db.exec(sql"insert into owners (email) values (?1)", [json.of(none)])), 1299),
+        ("NOT NULL on update", caught(() => try db.exec(sql"update owners set email = ?1", [json.of(none)])), 1299),
+        ("CHECK on insert", caught(() => try db.exec(sql"insert into pets (owner, age) values (1, ?1)", [json.of(-424_242)])), 275),
+        ("CHECK on update", caught(() => try db.exec(sql"update pets set age = ?1", [json.of(-424_242)])), 275),
+        ("FOREIGN KEY on insert", caught(() => try db.exec(sql"insert into pets (owner, age) values (?1, 1)", [json.of(424_242)])), 787),
+        ("FOREIGN KEY on update", caught(() => try db.exec(sql"update pets set owner = ?1", [json.of(424_242)])), 787),
+        ("FOREIGN KEY on delete", caught(() => try db.exec(sql"delete from owners where id = ?1", [json.of(1)])), 787),
+        ("a STRICT column's type", caught(() => try db.exec(sql"insert into strict_n values (?1)", [json.of("secret-text")])), 3091),
+    ]
+    for (name, e, want) in cases {
+        const err = e ?? panic(`failed: {name} was not refused`)
+        const shown = `{err}`
+        match err {
+            SqliteError.Failed(code, kind, _, _, _) => expect(code == want and kind == "constraint", `{name}: code {code} ({kind}), wanted {want}`),
+            _ => panic(`failed: {name} failed as {shown}`),
+        }
+        expect(not shown.contains("secret") and not shown.contains("424242"), `{name}: no value in the error: {shown}`)
+    }
+    const owners = try db.query<Count>(sql"select count(*) as n from owners")
+    expect(owners[0].n == 1, "refused statements change nothing")
+}

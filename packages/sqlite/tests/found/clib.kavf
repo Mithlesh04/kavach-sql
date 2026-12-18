@@ -1,0 +1,6 @@
+// Found by `kavach test` (spec 11.4). Generated: commit it, never edit it.
+sqlite3_errstr(0)
+sqlite3_libversion()
+open("", 0, 0)
+message_of(0)
+version()

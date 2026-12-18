@@ -1,0 +1,192 @@
+// SQLite for Kavach, through SQLite's C library. Safe by default:
+//   - queries are `sql"…"` literals, checked when the program is compiled
+//     (Kavach spec 10.15), and checked again before preparing, so a value
+//     can't be pasted into one; values are always bound (`?1`, `?2`, …);
+//   - one statement per query: a second one is refused, not skipped;
+//   - every connection turns on foreign keys and turns off trusted schema
+//     (a database file can't make its views or triggers call functions
+//     with side effects), and waits for a busy file instead of failing;
+//   - `file:` URIs are refused, so a path can't carry URI parameters;
+//   - errors point at the SQL, and never hold a value.
+// C runs only natively: `kavach build`, or `kavach run --native`.
+//
+// This file holds the types and the package's functions. The methods live
+// in `extend` blocks: running queries (run.kav), transactions (tx.kav),
+// hints for errors about names (hints.kav), migrations (migrations.kav).
+// The C calls are all in clib.kav.
+
+use std.json
+use sql as shared_sql
+use clib
+use lex
+use lex.{Token}
+use syntax
+use values
+use run
+use tx
+use hints
+use migrations
+use statements
+
+/// One SQLite statement, written as a `sql"…"` or `` sql`…` `` literal:
+/// checked when the program is compiled. In quotes it is raw, so values
+/// travel apart as `?1`, `:name`; in backticks each `{…}` is a value that
+/// becomes `?` in the text and travels apart in `params` (spec 10.15).
+pub(out) type Query {
+    text: String
+    params: [Json] = []
+}
+
+/// SQL for SQLite, checked when the program is compiled.
+pub(out) literal sql: Query check check_sql param sqlite_param language "sql"
+
+/// Several statements with no values, written as a `script"…"` literal.
+pub(out) type Script {
+    text: String
+}
+
+/// SQLite statements run together, checked when the program is compiled.
+pub(out) literal script: Script check check_script language "sql"
+
+/// SQL known only when the program runs. `kavach audit` lists every call.
+pub(out) audited fn dynamic(text: String) -> Query {
+    Query(text: text)
+}
+
+/// A script known only when the program runs. `kavach audit` lists every
+/// call.
+pub(out) audited fn dynamic_script(text: String) -> Script {
+    Script(text: text)
+}
+
+/// How to open a database file.
+pub(out) type Options {
+    /// Open the file only to read it.
+    pub readonly: Bool = false
+    /// Create the file when it doesn't exist.
+    pub create: Bool = true
+    /// How long a statement waits for a file another connection is
+    /// writing, before failing with `busy`.
+    pub busy_timeout: Duration = 5.seconds
+    /// How many prepared statements the connection keeps, by their SQL:
+    /// a query run again skips the checks and SQLite's parsing. 0 keeps
+    /// none.
+    pub statements: Int = 64
+    /// The longest one statement may run: SQLite stops it then, and it
+    /// fails with `interrupt`. 0 for no limit.
+    pub timeout: Duration = 30.seconds
+}
+
+/// Why a database call failed. `Failed`: SQLite refused, with its extended
+/// result code (`2067` is a UNIQUE constraint), `kind` naming its primary
+/// code (`constraint`, `busy`, …), its message, and where in the SQL it
+/// points (`at`, a character position) when it knows, and a hint (a
+/// table or column the query may have meant). `Invalid` lists
+/// what was found wrong before running. `RolledBack`: a transaction was
+/// rolled back, not committed. Values are never in an error.
+pub(out) type SqliteError =
+    Failed(code: Int, kind: String, message: String, at: Int?, hint: String) |
+    Invalid(problems: [LiteralProblem]) |
+    Decode(error: JsonError) |
+    Closed |
+    RolledBack(reason: String)
+
+/// A connection to one database file. Tasks may share it: each statement
+/// runs whole before another starts. A transaction belongs to the
+/// connection, so a task that runs one should have a `Db` of its own.
+pub(out) type Db {
+    handle: clib.Handle
+    depth: Shared<Int>
+    began: Shared<Bool>
+    cache: statements.Cache
+    timeout_ms: Int
+}
+
+/// Opens the database file at `path` (`":memory:"` for one in memory).
+pub(out) fn open(path: String, options: Options = Options()) -> Db ! SqliteError uses Fs {
+    if path.contains(`\u{0}`) or path.is_empty() {
+        fail SqliteError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "the path is empty or holds a NUL character")])
+    }
+    if path.lower().starts_with("file:") {
+        fail SqliteError.Invalid(problems: [LiteralProblem(at: 0, length: 5, message: "a file: URI isn't taken: its parameters could change how the file is opened", hint: "pass the file's path, and Options for the rest")])
+    }
+    const read_write = if options.readonly { 0x1 } else if options.create { 0x6 } else { 0x2 }
+    // SQLITE_OPEN_FULLMUTEX, so tasks may share it; SQLITE_OPEN_EXRESCODE.
+    const flags = read_write + 0x10000 + 0x2000000
+    const h = clib.open(path, flags, options.busy_timeout.ms.clamp(0, 2_147_483_647)) catch e => fail SqliteError.Failed(code: e.0, kind: kind_of(e.0), message: shared_sql.clean(e.1), at: none, hint: "")
+    const db = Db(handle: h, depth: Shared(0), began: Shared(false), cache: statements.cache(options.statements), timeout_ms: options.timeout.ms.max(0))
+    try db.run_script("pragma foreign_keys = on; pragma trusted_schema = off;")
+    db
+}
+
+/// The SQLite library's version, as `3.54.1`.
+pub(out) fn version() -> String uses Fs {
+    clib.version()
+}
+
+/// A parameter that binds as a blob: `[sqlite.blob(data)]`. Plain text,
+/// base64 or not, binds as text, since SQLite's parameters have no types.
+/// A blob column reads back as base64, as Kavach gives `Bytes` in JSON.
+pub(out) fn blob(data: Bytes) -> Json {
+    values.blob(data)
+}
+
+/// The word for a result code's primary part (`code % 256`).
+pub(out) fn kind_of(code: Int) -> String
+    example kind_of(2067) == "constraint"
+    example kind_of(5) == "busy"
+    example kind_of(1) == "error"
+{
+    const names = ["ok", "error", "internal", "perm", "abort", "busy", "locked", "nomem", "readonly", "interrupt", "ioerr", "corrupt", "notfound", "full", "cantopen", "protocol", "empty", "schema", "toobig", "constraint", "mismatch", "misuse", "nolfs", "auth", "format", "range", "notadb", "notice", "warning"]
+    const n = code % 256
+    if n >= 0 and n < names.len() { names[n] } else { "error" }
+}
+
+/// How SQLite writes each parameter of a `` sql`…` ``: `?`, in order.
+pub(out) fn sqlite_param(n: Int) -> String
+    example sqlite_param(2) == "?"
+{
+    "?"
+}
+
+/// What can be seen wrong in `sql` without a database. The compiler runs
+/// it on every `sql"…"` literal.
+pub(out) fn check_sql(sql: String) -> [LiteralProblem] {
+    syntax.check_sql(sql)
+}
+
+/// What can be seen wrong in a script without a database. The compiler
+/// runs it on every `script"…"` literal.
+pub(out) fn check_script(sql: String) -> [LiteralProblem] {
+    syntax.check_script(sql)
+}
+
+/// `sql` as tokens, for colouring it: keywords, names, text, blobs,
+/// numbers, parameters, operators, comments.
+pub(out) fn tokens(sql: String) -> [Token] {
+    lex.lex(sql).tokens
+}
+
+/// Every problem in `text`, each shown under the SQL as the compiler shows
+/// errors.
+pub(out) fn explain(text: String) -> String {
+    syntax.check_sql(text).map(p => shared_sql.explain(text, p)).join(`\n`)
+}
+
+/// The error `e` from running `query`, shown under the SQL where it
+/// points.
+pub(out) fn explain_error(e: SqliteError, query: Query) -> String {
+    match e {
+        SqliteError.Failed(code, kind, message, at, hint) => if let a = at {
+            shared_sql.explain(query.text, LiteralProblem(at: a, length: run.word_at(query.text, a), message: `{message} ({kind}, {code})`, hint: hint))
+        } else if hint.is_empty() {
+            `error: {message} ({kind}, {code})`
+        } else {
+            `error: {message} ({kind}, {code})\n  hint: {hint}`
+        },
+        SqliteError.Invalid(problems) => problems.map(p => shared_sql.explain(query.text, p)).join(`\n`),
+        SqliteError.Decode(error) => `error: a row doesn't fit the record: {error}`,
+        SqliteError.Closed => "error: the database is closed",
+        SqliteError.RolledBack(reason) => `error: rolled back: {reason}`,
+    }
+}

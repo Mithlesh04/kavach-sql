@@ -1,0 +1,84 @@
+// Migrations: numbered SQL scripts, each applied once, in order, recorded
+// in a table with a checksum (`db.migrate`). What to apply is planned by
+// the shared `sql` package; this file runs the plan on SQLite. Each step
+// plans again inside `BEGIN IMMEDIATE`, which holds the file's write lock,
+// so two programs migrating one file apply each migration once.
+
+use std.json
+use sqlite
+use sqlite.{Db, SqliteError, Query, Script, script}
+use sql.migrations
+use sql.migrations.{Applied}
+
+/// One migration. `sql` may hold several statements. Most run inside a
+/// transaction, so a failure leaves nothing half done; set `transaction`
+/// to false for one that can't (`VACUUM`, `PRAGMA journal_mode`).
+pub(out) type Migration {
+    pub version: Int
+    pub name: String
+    pub sql: Script
+    pub transaction: Bool = true
+}
+
+/// `m` as the shared `sql` package plans it: its SQL as text.
+fn shared(m: Migration) -> migrations.Migration {
+    migrations.Migration(version: m.version, name: m.name, sql: m.sql.raw(), transaction: m.transaction)
+}
+
+/// The migrations still to apply, in order, or every reason not to apply
+/// any (sql.migrations).
+pub(out) fn plan(list: [Migration], applied: [Applied]) -> [Migration] ! [LiteralProblem]
+    example plan([Migration(version: 1, name: "a", sql: script"select 1")], []) == [Migration(version: 1, name: "a", sql: script"select 1")]
+{
+    const todo = try migrations.plan(list.map(m => shared(m)), applied)
+    list.filter(m => todo.any(t => t.version == m.version))
+}
+
+extend Db {
+    /// Applies the migrations the database doesn't have yet, in order,
+    /// and gives how many it applied. A migration that fails is rolled
+    /// back, with the ones before it kept, and fails with its error.
+    pub fn migrate(self, list: [Migration]) -> Int ! SqliteError uses Fs {
+        try self.run_script("create table if not exists kavach_migrations (version integer primary key, name text not null, checksum text not null, applied_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))")
+        let count = 0
+        while true {
+            try self.run_script("begin immediate")
+            const next = self.next(list) catch e => {
+                self.run_script("rollback") catch _ => {}
+                fail e
+            }
+            const m = next ?? {
+                try self.run_script("commit")
+                return count
+            }
+            if not m.transaction {
+                try self.run_script("commit")
+            }
+            self.run_script(m.sql.raw()) catch e => {
+                if m.transaction {
+                    self.run_script("rollback") catch _ => {}
+                }
+                fail e
+            }
+            const record = self.exec(Query.of("insert into kavach_migrations (version, name, checksum) values (?1, ?2, ?3)"), [json.of(m.version), json.of(m.name), json.of(migrations.checksum(shared(m)))]) catch e => {
+                if m.transaction {
+                    self.run_script("rollback") catch _ => {}
+                }
+                fail e
+            }
+            if m.transaction {
+                try self.run_script("commit")
+            }
+            count += record
+        }
+        count
+    }
+
+    /// The first migration of `list` the database doesn't have, from
+    /// what it says it applied.
+    fn next(self, list: [Migration]) -> Migration? ! SqliteError uses Fs {
+        const done = try self.query<Applied>(Query.of("select version, name, checksum from kavach_migrations order by version"))
+        const todo = plan(list, done) catch problems => fail SqliteError.Invalid(problems: problems)
+        if todo.is_empty() { none } else { todo[0] }
+    }
+}

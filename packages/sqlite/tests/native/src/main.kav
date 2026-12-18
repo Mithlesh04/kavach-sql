@@ -1,0 +1,53 @@
+// Runs sqlite against SQLite's C library, natively: see README.md. Prints
+// each group of checks and panics at the first one that fails.
+
+use std.json
+use std.fs
+use sqlite
+use sqlite.{sql, script, Db, SqliteError, Options}
+use basics
+use errors
+use safety
+use tx_checks
+use migrate_checks
+use cache_checks
+use matrix
+use tx_matrix
+use check.{expect, fails}
+
+fn main() uses Fs, Console {
+    print(`sqlite {sqlite.version()}`)
+    const db = sqlite.open(":memory:") catch e => panic(`{e}`)
+    basics.run(db) catch e => panic(`{e}`)
+    errors.run(db) catch e => panic(`{e}`)
+    safety.run(db) catch e => panic(`{e}`)
+    tx_checks.run(db) catch e => panic(`{e}`)
+    migrate_checks.run() catch e => panic(`{e}`)
+    cache_checks.run() catch e => panic(`{e}`)
+    matrix.run() catch e => panic(`{e}`)
+    tx_matrix.run() catch e => panic(`{e}`)
+    files() catch e => panic(`{e}`)
+    db.close()
+    fails(() => try db.exec(sql"select 1"), "Closed")
+    print("sqlite: all good")
+}
+
+/// A database in a file: written, then read with `readonly`, which can't
+/// write.
+fn files() ! SqliteError uses Fs, Console {
+    // In the folder the checks run in; README.md says which.
+    const path = "kavach-sqlite-native.db"
+    fs.remove(path) catch _ => {}
+    const db = try sqlite.open(path)
+    try db.script(script"create table kv (k text primary key, v text)")
+    const _ = try db.exec(sql"insert into kv values (?1, ?2)", [json.of("a"), json.of("b")])
+    db.close()
+    const ro = try sqlite.open(path, Options(readonly: true))
+    const rows = try ro.rows(sql"select v from kv where k = ?1", [json.of("a")])
+    expect(rows.len() == 1 and rows[0] == json.of({"v": json.of("b")}), "a file keeps its rows")
+    fails(() => try ro.exec(sql"insert into kv values ('c', 'd')"), "readonly")
+    fails(() => try sqlite.open("kavach-no-such-dir/x.db", Options(create: false)), "cantopen")
+    fails(() => try sqlite.open(`file:{path}?mode=rwc`), "file: URI")
+    ro.close()
+    print("files: written, read back, and read-only refuses writes")
+}

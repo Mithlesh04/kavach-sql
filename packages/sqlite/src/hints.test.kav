@@ -1,0 +1,48 @@
+// Hints for SQLite's errors about names, without a database: the name a
+// message is about, where it is in the SQL, and the advice.
+
+test "the name each kind of message is about" {
+    const cases: [(String, String?)] = [
+        ("no such table: ownrs", "ownrs"),
+        ("no such table: main.ownrs", "ownrs"),
+        ("no such column: o.mail", "mail"),
+        ("no such column: main.owners.mail", "mail"),
+        ("no such column: mail", "mail"),
+        ("no such function: lenght", "lenght"),
+        (`near "selec": syntax error`, "selec"),
+        (`near "": syntax error`, ""),
+        (`near "x`, none),
+        ("No such table: ownrs", none),
+        ("UNIQUE constraint failed: owners.email", none),
+        ("NOT NULL constraint failed: owners.email", none),
+        ("", none),
+    ]
+    for (message, want) in cases {
+        assert `{message}: {named(message)}` == `{message}: {want}`
+    }
+}
+
+test "where the name is in the SQL, as a whole word" {
+    const cases: [(String, String, Int?)] = [
+        ("select id from ownrs", "ownrs", 15),
+        ("select id from OWNRS", "ownrs", 15),
+        ("ownrs", "ownrs", 0),
+        ("select xownrs from t", "ownrs", none),
+        ("select ownrsx from t", "ownrs", none),
+        ("select a from t", "ownrs", none),
+        ("select o.mail from owners o", "mail", 9),
+    ]
+    for (sql, name, want) in cases {
+        assert `{sql} / {name}: {place(sql, name)}` == `{sql} / {name}: {want}`
+    }
+}
+
+test "the advice names the closest, and lists at most 12 names" {
+    const twelve = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "j10", "k11", "l12"]
+    assert advice("zzzzzz", twelve, "tables") == `the tables are: {twelve.join(", ")}`
+    const thirteen = [twelve, ["m13"]].flat_map(x => x)
+    assert advice("zzzzzz", thirteen, "tables") == `the tables are: {twelve.join(", ")}, …`
+    assert advice("m14", thirteen, "columns").starts_with(`did you mean "m13"? The columns are: a1,`)
+    assert advice("EMIAL", ["email"], "columns") == `did you mean "email"? The columns are: email`
+    assert advice("x", [], "columns") == "there are no columns"
+}

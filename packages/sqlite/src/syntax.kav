@@ -1,0 +1,189 @@
+// Checking SQLite SQL before it reaches the library. Pure. `check_sql` is
+// what the compiler will run on `sqlite.sql"…"` literals once Kavach has
+// tagged literals; until then the driver runs it before preparing.
+
+use lex
+use lex.{Token, TokenKind}
+
+/// The highest parameter number SQLite takes (SQLITE_MAX_VARIABLE_NUMBER).
+pub(out) fn max_params() -> Int
+    example max_params() == 32_766
+{
+    32_766
+}
+
+/// Every problem `sql` has that can be seen without a database: text,
+/// names or comments never closed, brackets that don't match, a second
+/// statement (SQLite would silently run only the first), parameter
+/// numbers skipped (SQLite would bind NULL there) or too high, and
+/// PostgreSQL's `$1` written for SQLite's `?1`.
+pub(out) fn check_sql(sql: String) -> [LiteralProblem]
+    example check_sql("select id from notes where id = ?1") == []
+    example check_sql("select 'open").len() == 1
+    example check_sql("select 1; select 2").len() == 1
+    example check_sql("select ?1, ?3").len() == 1
+    example check_sql("select :a, @b, $c") == []
+    example check_sql("select $1").len() == 1
+    example check_sql("create trigger t after insert on a begin insert into b values (1); delete from c; end") == []
+{
+    if let at = sql.index_of(`\u{0}`) {
+        return [LiteralProblem(at: at, length: 1, message: "the query holds a NUL character", hint: "values go in parameters (?1), never in the SQL")]
+    }
+    const lexed = lex.lex(sql)
+    const tokens = lex.significant(lexed.tokens)
+    if tokens.is_empty() {
+        return [LiteralProblem(at: 0, length: sql.len().max(1), message: "the query is empty")]
+    }
+    [lexed.problems, brackets(tokens), statements(tokens), parameters(tokens)].flat_map(p => p)
+}
+
+/// `(` each closed, in order.
+/// `check_sql` for a script: several statements and no parameters, since
+/// a script runs without values.
+pub(out) fn check_script(sql: String) -> [LiteralProblem]
+    example check_script("create table a (x); create index a_x on a (x);") == []
+    example check_script("select ?1").len() == 1
+    example check_script("select (1").len() == 1
+{
+    if let at = sql.index_of(`\u{0}`) {
+        return [LiteralProblem(at: at, length: 1, message: "the script holds a NUL character")]
+    }
+    const lexed = lex.lex(sql)
+    const tokens = lex.significant(lexed.tokens)
+    if tokens.is_empty() {
+        return [LiteralProblem(at: 0, length: sql.len().max(1), message: "the script is empty")]
+    }
+    const params = tokens.filter(t => t.kind == TokenKind.Param).map(t => LiteralProblem(at: t.at, length: t.text.len(), message: "a script takes no parameters", hint: "run a statement with values through query or exec"))
+    [lexed.problems, brackets(tokens), params].flat_map(p => p)
+}
+
+fn brackets(tokens: [Token]) -> [LiteralProblem] {
+    let open: [Token] = []
+    let out: [LiteralProblem] = []
+    for t in tokens.filter(t => t.kind == TokenKind.Punct) {
+        if t.text == "(" {
+            open.push(t)
+        } else if t.text == ")" {
+            if open.is_empty() {
+                out.push(LiteralProblem(at: t.at, length: 1, message: "this ) closes nothing", hint: "remove it, or add the ( it closes"))
+            } else {
+                open = open[:#1]
+            }
+        }
+    }
+    for o in open {
+        out.push(LiteralProblem(at: o.at, length: 1, message: "this ( is never closed", hint: "add its )"))
+    }
+    out
+}
+
+/// One statement per query: anything after a `;` but more `;`s. Inside a
+/// trigger's `BEGIN … END`, `;` ends statements of the trigger.
+fn statements(tokens: [Token]) -> [LiteralProblem] {
+    let trigger = false
+    let depth = 0
+    let ended = false
+    for t in tokens {
+        const word = if t.kind == TokenKind.Keyword { t.text.lower() } else { "" }
+        if word == "trigger" {
+            trigger = true
+        } else if trigger and (word == "begin" or (word == "case" and depth > 0)) {
+            depth += 1
+        } else if word == "end" and depth > 0 {
+            depth -= 1
+        }
+        if depth > 0 {
+            continue
+        }
+        if t.kind == TokenKind.Punct and t.text == ";" {
+            ended = true
+        } else if ended {
+            return [LiteralProblem(at: t.at, length: t.text.len(), message: "a second statement: SQLite would run only the first", hint: "run it as its own query, or use db.script for several")]
+        }
+    }
+    []
+}
+
+/// The number each parameter gets, as SQLite gives them: `?NNN` is NNN,
+/// `?` the next after the highest so far, a name the same number each
+/// time it appears.
+fn numbers(tokens: [Token]) -> [Int] {
+    let names: {String: Int} = {:}
+    let highest = 0
+    let out: [Int] = []
+    for t in tokens.filter(t => t.kind == TokenKind.Param) {
+        let n = 0
+        if t.text == "?" {
+            n = highest + 1
+        } else if t.text.starts_with("?") {
+            n = Int(t.text[1:]) catch _ => 0
+        } else {
+            n = names.get(t.text) ?? highest + 1
+            names[t.text] = n
+        }
+        highest = highest.max(n)
+        out.push(n)
+    }
+    out
+}
+
+/// How many values a query takes: its highest parameter number.
+pub(out) fn params(sql: String) -> Int
+    example params("select ?1, ?3") == 3
+    example params("select ?, ?") == 2
+    example params("select :a, :b, :a") == 2
+    example params("select 1") == 0
+{
+    let most = 0
+    for n in numbers(lex.significant(lex.lex(sql).tokens)) {
+        most = most.max(n)
+    }
+    most
+}
+
+/// Numbers too high or skipped, `$1` for `?1`, and `?` mixed with
+/// numbered parameters.
+fn parameters(tokens: [Token]) -> [LiteralProblem] {
+    const ps = tokens.filter(t => t.kind == TokenKind.Param)
+    const ns = numbers(tokens)
+    let out: [LiteralProblem] = []
+    let seen: Set<Int> = Set.of()
+    let most = 0
+    let high: Token? = none
+    for (i, t) in ps.enumerate() {
+        const n = ns[i]
+        if n < 1 or n > max_params() {
+            out.push(LiteralProblem(at: t.at, length: t.text.len(), message: `{t.text} isn't a parameter: numbers go from ?1 to ?{max_params()}`))
+            continue
+        }
+        if t.text.len() > 1 and t.text.starts_with("$") and (Int(t.text[1:]) catch _ => -1) >= 0 {
+            out.push(LiteralProblem(at: t.at, length: t.text.len(), message: `{t.text} is PostgreSQL's way: SQLite reads it as a name`, hint: `write ?{t.text[1:]}`))
+        }
+        seen.add(n)
+        if n > most {
+            high = t
+        }
+        most = most.max(n)
+    }
+    if ps.any(p => p.text == "?") and ps.any(p => p.text.len() > 1) {
+        out.push(LiteralProblem(at: ps[0].at, length: 1, message: "? mixed with numbered or named parameters: its number is hard to see", hint: "number every parameter: ?1, ?2, …", warning: true))
+    }
+    const at = high?.at ?? 0
+    const length = (high?.text ?? "?").len()
+    const hint = "number parameters ?1, ?2, … with none skipped"
+    let skipped: [Int] = []
+    for n in 1..most {
+        if not seen.contains(n) {
+            skipped.push(n)
+        }
+    }
+    // A long run of them is one mistake, such as `?1000` for `?1`.
+    if skipped.len() > 3 {
+        out.push(LiteralProblem(at: at, length: length, message: `{skipped.len()} numbers below ?{most} are never used, ?{skipped[0]} first: SQLite would bind NULL to them`, hint: hint))
+        return out
+    }
+    for n in skipped {
+        out.push(LiteralProblem(at: at, length: length, message: `?{n} is never used, but ?{most} is: SQLite would bind NULL to ?{n}`, hint: hint))
+    }
+    out
+}

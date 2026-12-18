@@ -1,0 +1,83 @@
+// Values without a database: what binds, blobs as parameters, and what
+// each declared type tells `sql.fit` about a column.
+
+test "each declared type gives the kind of value SQLite's affinity keeps" {
+    const cases = [
+        // INTEGER affinity: the type holds "INT".
+        ("INT", "integer"), ("INTEGER", "integer"), ("integer", "integer"), ("TINYINT", "integer"),
+        ("SMALLINT", "integer"), ("MEDIUMINT", "integer"), ("BIGINT", "integer"), ("UNSIGNED BIG INT", "integer"),
+        ("INT2", "integer"), ("INT8", "integer"),
+        // "INT" comes first, wherever it is: "FLOATING POINT" holds it.
+        ("FLOATING POINT", "integer"), ("POINT", "integer"), ("INTERVAL", "integer"), ("CHARINT", "integer"),
+        ("DOUBLE INT", "integer"),
+        // TEXT affinity: "CHAR", "CLOB" or "TEXT".
+        ("CHARACTER(20)", "string"), ("VARCHAR(10)", "string"), ("varchar(20)", "string"),
+        ("VARYING CHARACTER(255)", "string"), ("NCHAR(55)", "string"), ("NATIVE CHARACTER(70)", "string"),
+        ("NVARCHAR(100)", "string"), ("TEXT", "string"), ("text", "string"), ("CLOB", "string"),
+        ("TEXTBLOB", "string"), ("CLOBBER", "string"),
+        // BLOB.
+        ("BLOB", "bytes"), ("blob", "bytes"), ("REAL BLOB", "bytes"),
+        // REAL affinity: "REAL", "FLOA" or "DOUB".
+        ("REAL", "number"), ("DOUBLE", "number"), ("DOUBLE PRECISION", "number"), ("FLOAT", "number"),
+        ("float", "number"),
+        // NUMERIC affinity, or none: values of any kind.
+        ("NUMERIC", "any"), ("DECIMAL(5,2)", "any"), ("DECIMAL(10,5)", "any"), ("DATE", "any"),
+        ("DATETIME", "any"), ("STRING", "any"), ("JSON", "any"), ("", "any"),
+        // Booleans, which SQLite stores as 1 and 0.
+        ("BOOLEAN", "boolean"), ("boolean", "boolean"), ("Boolean", "boolean"), ("BOOL", "boolean"),
+    ]
+    for (declared, kind) in cases {
+        const c = describe("c", declared)
+        assert `{declared}: {c.kind}` == `{declared}: {kind}`
+        assert c.name == "c" and c.type_name == declared and c.nullable == none
+    }
+    const expression = describe("n", none)
+    assert expression.kind == "any" and expression.type_name == "an expression"
+}
+
+test "which declared types read back as true and false" {
+    const cases = [("BOOLEAN", true), ("bool", true), ("BOOL", true), ("Boolean", true), ("INTEGER", false), ("TINYINT(1)", false), ("", false), ("BIT", false)]
+    for (declared, want) in cases {
+        assert `{declared}: {is_boolean(declared)}` == `{declared}: {want}`
+    }
+}
+
+test "what binds as one value, and why the rest doesn't" {
+    const binds = [
+        json.of(0), json.of(-1), json.of(9_223_372_036_854_775_807), json.of(-9_223_372_036_854_775_807 - 1),
+        json.of(1.5), json.of(-0.0), json.of(1e300),
+        json.of(""), json.of("é世🙂"), json.of(`a\u{0}b`), json.of("aGk="),
+        json.of(true), json.of(false), json.of(none),
+        blob(Bytes([])), blob(Bytes([0])), blob(Bytes([0, 255, 16])),
+    ]
+    for v in binds {
+        assert `{v}: {unbindable(v)}` == `{v}: none`
+    }
+    const refused = [
+        (json.of([1, 2]), "a list or object"),
+        (json.of([]), "a list or object"),
+        (json.of({"a": json.of(1)}), "a list or object"),
+        (json.of({`$blob`: json.of(1)}), "a list or object"),
+        (json.of({`$blob`: json.of("aGk="), "x": json.of(1)}), "a list or object"),
+        (json.of({`$blob`: json.of("not base64!")}), "a list or object"),
+        (json.parse("18446744073709551616") catch _ => json.of([]), "too big for 64 bits"),
+        (json.parse("-9223372036854775809") catch _ => json.of([]), "too big for 64 bits"),
+    ]
+    for (v, why) in refused {
+        assert `{v}: {(unbindable(v) ?? "").contains(why)}` == `{v}: true`
+    }
+}
+
+test "a blob parameter holds its bytes, and nothing else is a blob" {
+    let all: [UInt8] = []
+    for n in 0..256 {
+        all.push(UInt8(n))
+    }
+    for data in [Bytes([]), Bytes([0]), Bytes([0xff, 0]), Bytes(all)] {
+        assert blob_of(blob(data)) == data
+    }
+    const not_blobs = [json.of("aGk="), json.of(none), json.of(1), json.of({`$blob`: json.of(1)}), json.of({`$blob`: json.of("%%")}), json.of({"blob": json.of("aGk=")}), json.of([json.of("aGk=")])]
+    for v in not_blobs {
+        assert `{v}: {blob_of(v)}` == `{v}: none`
+    }
+}
