@@ -87,7 +87,7 @@ Kavach links the system's SQLite: `-lsqlite3` on Linux and macOS (install `libsq
 
 ```toml
 [dependencies]
-sqlite = { git = "https://github.com/Mithlesh04/kavach-sql", dir = "packages/sqlite", can = ["Fs"], unsafe = true }
+sqlite = { git = "https://github.com/Mithlesh04/kavach-sql", tag = "v1.0.0", dir = "packages/sqlite", can = ["Fs"], unsafe = true }
 ```
 
 ## Files
@@ -102,6 +102,7 @@ sqlite = { git = "https://github.com/Mithlesh04/kavach-sql", dir = "packages/sql
 | [src/statements.kav](src/statements.kav) | The statements a connection keeps prepared, by their SQL |
 | [src/migrations.kav](src/migrations.kav) | `Migration`, and `db.migrate`, which runs the plan `sql.migrations` makes |
 | [src/clib.kav](src/clib.kav) | SQLite's C functions, each in a small safe function: the package's only `unsafe` code |
+| `vendor/sql/` | A copy of [sql](../sql/README.md), made by `scripts/copy-sql`: never edited here |
 | [src/lex.kav](src/lex.kav) | SQL as SQLite reads it, cut into tokens |
 | [src/syntax.kav](src/syntax.kav) | The checks: unclosed text and names, brackets, one statement (trigger bodies allowed), parameter numbers |
 

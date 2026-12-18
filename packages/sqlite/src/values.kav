@@ -7,7 +7,7 @@ use std.base64
 use std.json
 use clib
 use clib.{Stmt}
-use sql.fit.{Column}
+use sqlite_sql.fit.{Column}
 
 /// Why a parameter can't be bound, or none when it can: SQLite stores
 /// null, whole numbers, floats, text and blobs (`blob(data)`). A list or

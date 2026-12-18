@@ -35,7 +35,7 @@ If nothing fits, stop and ask. Don't create a new top-level folder without a dec
 ## 3. What depends on what
 
 - `sql` depends on Kavach and its standard library only, and is pure: no capabilities. It never names one database.
-- A driver depends on `sql` and on Kavach. What only one database needs stays in its driver.
+- A driver depends on `sql` and on Kavach. It uses its copy in `vendor/sql`: edit `packages/sql`, then run `scripts/copy-sql` ([decision 0004](docs/decisions/0004-drivers-carry-a-copy-of-sql.md)). What only one database needs stays in its driver.
 - Every `pub` function declares the capabilities it uses; users grant them by name in `kavach.toml`.
 
 ## 4. Security rules

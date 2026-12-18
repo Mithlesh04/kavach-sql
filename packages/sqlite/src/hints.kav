@@ -2,7 +2,7 @@
 // the mark can go under it when SQLite gives no position, and the name
 // the query most likely meant, read from the schema.
 
-use sql.fit
+use sqlite_sql.fit
 use sqlite
 use sqlite.{Db, Query}
 

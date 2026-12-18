@@ -1,8 +1,8 @@
 [package]
 name = "sqlite"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2026"
 unsafe = true     # SQLite's C library, in src/clib.kav only
 
 [dependencies]
-sql = { path = "../sql" }
+sqlite_sql = { path = "vendor/sql" }     # a copy of ../sql (docs/decisions/0004)

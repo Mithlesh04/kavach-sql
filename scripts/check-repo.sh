@@ -2,6 +2,7 @@
 # Checks the repository rules from AGENTS.md:
 #   1. no file we write is longer than 500 lines
 #   2. every relative Markdown link points to a file (and heading) that exists
+#   3. sqlite's copy of packages/sql is the same as packages/sql
 # Usage: sh scripts/check-repo.sh     Twin: scripts/check-repo.ps1 (keep both in sync)
 #
 # Each check is one pass over all the files, not a program per file:
@@ -82,6 +83,9 @@ if [ -s "$tmp/anchors" ]; then
         !(($3 "\t" $4) in have) { printf "BROKEN    %s -> %s (no such heading)\n", $1, $2; bad = 1 }
         END { exit bad }' "$tmp/slugs" "$tmp/anchors" || fail=1
 fi
+
+# 3. The copy (decision 0004).
+sh scripts/copy-sql.sh --check || fail=1
 
 if [ "$fail" -eq 0 ]; then
     echo "check-repo: all good"

@@ -7,8 +7,8 @@
 use std.json
 use sqlite
 use sqlite.{Db, SqliteError, Query, Script, script}
-use sql.migrations
-use sql.migrations.{Applied}
+use sqlite_sql.migrations
+use sqlite_sql.migrations.{Applied}
 
 /// One migration. `sql` may hold several statements. Most run inside a
 /// transaction, so a failure leaves nothing half done; set `transaction`

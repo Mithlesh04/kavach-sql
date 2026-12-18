@@ -16,7 +16,7 @@
 // The C calls are all in clib.kav.
 
 use std.json
-use sql as shared_sql
+use sqlite_sql as shared_sql
 use clib
 use lex
 use lex.{Token}

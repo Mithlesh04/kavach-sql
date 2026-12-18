@@ -67,6 +67,10 @@ foreach ($f in $files | Where-Object { $_.Extension -eq '.md' }) {
     }
 }
 
+# 3. The copy of packages/sql (decision 0004).
+powershell -NoProfile -File (Join-Path $PSScriptRoot 'copy-sql.ps1') -Check
+if ($LASTEXITCODE -ne 0) { $fail = $true }
+
 if ($fail) { exit 1 }
 Write-Output 'check-repo: all good'
 exit 0

@@ -5,8 +5,8 @@
 // last row, so the error it reads is its own.
 
 use std.json
-use sql
-use sql.fit
+use sqlite_sql as sql
+use sqlite_sql.fit
 use sqlite
 use sqlite.{Db, SqliteError, Query, Script}
 use clib

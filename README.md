@@ -9,7 +9,7 @@ SQL for [Kavach](https://github.com/mithlesh04/kavach): what every SQL driver sh
 
 ```toml
 [dependencies]
-sql = { git = "https://github.com/Mithlesh04/kavach-sql", dir = "packages/sql" }
+sql = { git = "https://github.com/Mithlesh04/kavach-sql", tag = "v1.0.0", dir = "packages/sql" }
 ```
 
 The rules for working here are in [AGENTS.md](AGENTS.md); why the repository is laid out this way is in [decision 0001](docs/decisions/0001-shared-sql-and-drivers.md).
